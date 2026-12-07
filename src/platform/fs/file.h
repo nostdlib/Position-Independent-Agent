@@ -41,7 +41,10 @@ public:
 	 * @details On Windows, uses NtCreateFile via indirect syscall. On POSIX, uses
 	 * the open() syscall with translated flags. On UEFI, uses EFI_FILE_PROTOCOL::Open.
 	 * On Windows, portable-device pseudo-paths (::mtp-...) open read-only through
-	 * the WPD layer instead; write-mode flags on them are rejected.
+	 * the WPD layer instead; write-mode flags on them are rejected. On Windows a
+	 * path resolves case-insensitively (open and existence check alike, like the
+	 * directory listing), and an open carrying none of the
+	 * write/create/truncate flags shares the file with other writers.
 	 * The returned File owns the handle and closes it on destruction (RAII).
 	 * @param path Null-terminated wide string file path.
 	 * @param flags Bitmask of ModeRead, ModeWrite, ModeAppend, ModeCreate, ModeTruncate, ModeBinary.

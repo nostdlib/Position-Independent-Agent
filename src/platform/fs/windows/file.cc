@@ -58,6 +58,13 @@ Result<File, Error> File::Open(PCWCHAR path, INT32 flags)
 		dwCreationDisposition = FILE_OVERWRITE;
 	}
 
+	// A read-only open shares everything, like the directory listing: a file
+	// another process holds open for writing (a document open in its
+	// application, a file still being copied onto removable media) must still
+	// be readable. Write/create/truncate opens keep the exclusive share.
+	if ((flags & (File::ModeWrite | File::ModeAppend | File::ModeCreate | File::ModeTruncate)) == 0)
+		dwShareMode = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+
 	// Synchronous I/O — PIR never uses overlapped file handles
 	ntFlags |= FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE;
 
@@ -70,8 +77,11 @@ Result<File, Error> File::Open(PCWCHAR path, INT32 flags)
 	if (!pathResult)
 		return Result<File, Error>::Err(pathResult, Error::Fs_OpenFailed);
 
+	// Case-insensitive like the directory listing and Delete: without the flag
+	// NTFS resolves each component case-sensitively, so a path that reached the
+	// agent in another case lists but its files never open.
 	OBJECT_ATTRIBUTES objAttr;
-	InitializeObjectAttributes(&objAttr, &ntPathU, 0, nullptr, nullptr);
+	InitializeObjectAttributes(&objAttr, &ntPathU, OBJ_CASE_INSENSITIVE, nullptr, nullptr);
 
 	IO_STATUS_BLOCK ioStatusBlock;
 	PVOID hFile = nullptr;
@@ -145,7 +155,9 @@ Result<VOID, Error> File::Exists(PCWCHAR path)
 	if (!pathResult)
 		return Result<VOID, Error>::Err(pathResult, Error::Fs_OpenFailed);
 
-	InitializeObjectAttributes(&objAttr, &uniName, 0, nullptr, nullptr);
+	// Case-insensitive like Open: a path that reached the agent in another case
+	// must exist exactly as its files do.
+	InitializeObjectAttributes(&objAttr, &uniName, OBJ_CASE_INSENSITIVE, nullptr, nullptr);
 	auto queryResult = NTDLL::ZwQueryAttributesFile(&objAttr, &fileBasicInfo);
 
 	NTDLL::RtlFreeUnicodeString(&uniName);
