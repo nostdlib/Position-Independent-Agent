@@ -37,6 +37,8 @@ public:
 		RunTest(allPassed, &TestCreateFilesInDirectories, "Create files in directories");
 		RunTest(allPassed, &TestWriteReadContent, "Write and read file content");
 		RunTest(allPassed, &TestFileExistence, "File existence checks");
+		RunTest(allPassed, &TestCaseInsensitiveOpen, "Case-insensitive open");
+		RunTest(allPassed, &TestReadSharesAnOpenWriter, "Read shares an open writer");
 		RunTest(allPassed, &TestDirectoryIteration, "Directory iteration");
 		RunTest(allPassed, &TestEmptyDirectoryIteration, "Empty directory iteration");
 		RunTest(allPassed, &TestVanishedEntriesSkipped, "Vanished entries skipped");
@@ -820,6 +822,160 @@ private:
 		}
 
 		return (BOOL)RmDir(L"empty_dir");
+	}
+
+	// Windows resolves a path case-insensitively on open and on the existence
+	// check alike, as the directory listing always did: a parent typed in
+	// another case (e:\dcim) lists fine, so its files must open and exist too.
+	// Without the flag NTFS answers each component case-SENSITIVELY.
+	static BOOL TestCaseInsensitiveOpen()
+	{
+#if defined(PLATFORM_WINDOWS)
+		if (!MkDir(L"CaseDir"))
+		{
+			LOG_ERROR("Failed to create CaseDir");
+			return false;
+		}
+		if (!CreateEmptyFile(L"CaseDir\\CaseFile.txt"))
+		{
+			LOG_ERROR("Failed to create CaseFile.txt");
+			(VOID)RmDir(L"CaseDir");
+			return false;
+		}
+
+		BOOL ok = true;
+		if (!PathExists(L"casedir\\casefile.txt"))
+		{
+			LOG_ERROR("File::Exists must resolve a path given in another case");
+			ok = false;
+		}
+
+		if (ok)
+		{
+			auto openResult = OpenTestFile(L"casedir\\CASEFILE.TXT", File::ModeRead);
+			if (!openResult)
+			{
+				LOG_ERROR("File::Open must resolve a path given in another case (error: %e)", openResult.Error());
+				ok = false;
+			}
+			else
+			{
+				openResult.Value().Close();
+			}
+		}
+
+		if (ok)
+		{
+			// The listing of that same lower-cased parent still names the file
+			// with its REAL case — the name an open must also accept.
+			WCHAR dirPath[128];
+			BuildTestPath(L"CASEDIR", Span<WCHAR>(dirPath));
+			auto iterResult = DirectoryIterator::Create(dirPath);
+			if (!iterResult)
+			{
+				LOG_ERROR("Failed to list CASEDIR (error: %e)", iterResult.Error());
+				ok = false;
+			}
+			else
+			{
+				DirectoryIterator &iter = iterResult.Value();
+				BOOL sawRealName = false;
+				while (iter.Next())
+				{
+					if (StringUtils::Equals(iter.Get().Name, L"CaseFile.txt"))
+						sawRealName = true;
+				}
+				iter.Close();
+				if (!sawRealName)
+				{
+					LOG_ERROR("The listing of CASEDIR does not name CaseFile.txt");
+					ok = false;
+				}
+			}
+		}
+
+		(VOID)RmFile(L"CaseDir\\CaseFile.txt");
+		return (BOOL)RmDir(L"CaseDir") && ok;
+#else
+		LOG_INFO("Case-insensitive open skipped (Windows-only: POSIX paths are case-sensitive)");
+		return true;
+#endif
+	}
+
+	// A read-only open shares the file with a writer: a document open in its
+	// application, or a file still being copied onto removable media, must stay
+	// readable. The writer's handle is kept OPEN while the reader opens — before
+	// the share-mode change a reader asking for FILE_SHARE_READ alone was
+	// refused with a sharing violation against the writer's access.
+	static BOOL TestReadSharesAnOpenWriter()
+	{
+		auto writerResult = OpenTestFile(L"shared_writer.txt",
+										 File::ModeCreate | File::ModeWrite | File::ModeTruncate);
+		if (!writerResult)
+		{
+			LOG_ERROR("Failed to open shared_writer.txt for writing");
+			return false;
+		}
+		File &writer = writerResult.Value();
+
+		const CHAR payload[] = "still being written";
+		constexpr USIZE payloadLen = sizeof(payload) - 1;
+		auto writeResult = writer.Write(Span<const UINT8>((const UINT8 *)payload, payloadLen));
+		if (!writeResult)
+		{
+			LOG_ERROR("Write to shared_writer.txt failed (error: %e)", writeResult.Error());
+			writer.Close();
+			(VOID)RmFile(L"shared_writer.txt");
+			return false;
+		}
+		if (writeResult.Value() != payloadLen)
+		{
+			LOG_ERROR("Write to shared_writer.txt: expected %u bytes, got %u", (UINT32)payloadLen, writeResult.Value());
+			writer.Close();
+			(VOID)RmFile(L"shared_writer.txt");
+			return false;
+		}
+
+		auto readerResult = OpenTestFile(L"shared_writer.txt", File::ModeRead);
+		if (!readerResult)
+		{
+			LOG_ERROR("Read-only open refused while a writer holds the file (error: %e)", readerResult.Error());
+			writer.Close();
+			(VOID)RmFile(L"shared_writer.txt");
+			return false;
+		}
+		File &reader = readerResult.Value();
+
+		CHAR buffer[32];
+		Memory::Zero(buffer, sizeof(buffer));
+		BOOL ok = true;
+		auto readResult = reader.Read(Span<UINT8>((UINT8 *)buffer, payloadLen));
+		if (!readResult)
+		{
+			LOG_ERROR("Read past an open writer failed (error: %e)", readResult.Error());
+			ok = false;
+		}
+		else if (readResult.Value() != payloadLen)
+		{
+			LOG_ERROR("Read past an open writer: expected %u bytes, got %u", (UINT32)payloadLen, readResult.Value());
+			ok = false;
+		}
+		else
+		{
+			for (USIZE i = 0; i < payloadLen; i++)
+			{
+				if (buffer[i] != payload[i])
+				{
+					LOG_ERROR("Content mismatch at index %llu", (UINT64)i);
+					ok = false;
+					break;
+				}
+			}
+		}
+
+		reader.Close();
+		writer.Close();
+		return (BOOL)RmFile(L"shared_writer.txt") && ok;
 	}
 
 	// An entry unlinked between getdents and its stat must not ship as a
