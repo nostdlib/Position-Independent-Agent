@@ -34,7 +34,9 @@ constexpr UINT32 FSTATAT_NOFOLLOW = 0x1000;
 #elif defined(PLATFORM_MACOS) || defined(PLATFORM_IOS)
 constexpr UINT32 FSTATAT_NOFOLLOW = 0x20;
 #elif defined(PLATFORM_FREEBSD)
-constexpr UINT32 FSTATAT_NOFOLLOW = 0x400;
+// AT_SYMLINK_NOFOLLOW is 0x200 on FreeBSD (0x400 is AT_SYMLINK_FOLLOW, which
+// fstatat rejects with EINVAL — EINVAL fails the listing below).
+constexpr UINT32 FSTATAT_NOFOLLOW = 0x200;
 #endif
 
 // fstatat errno of an entry unlinked between getdents and the stat. EACCES is a
