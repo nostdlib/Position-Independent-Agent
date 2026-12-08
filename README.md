@@ -50,7 +50,7 @@ This project solves that: a full C++23 codebase that compiles to position-indepe
 - **TLS 1.3 + WebSocket** - Encrypted command-and-control over `wss://` using ChaCha20-Poly1305 AEAD (RFC 8446, RFC 6455)
 - **Binary Command Protocol** - 11 command types over WebSocket:
   - `Hello` - handshake: `AgentBuildInfo` (API version, agent name id, commit hash — first, so the C2 can determine the packet structure) + `SystemInfo` (machine UUID, hostname, username, CPU architecture, agent platform, OS version) + 64-bit `CapabilityMask`
-  - `GetDirectoryContent` - Directory listing with metadata
+  - `GetDirectoryContent` - Directory listing with metadata, sent page by page when the directory is too big for one frame
   - `GetFileContent` - File read at offset
   - `GetFileChunkHash` - SHA-256 hash of file chunk
   - `OpenShell` / `CloseShell` - Interactive shell session lifecycle (PTY on POSIX, `cmd.exe` on Windows)
@@ -414,10 +414,22 @@ Which feature categories are supported is fixed at **compile time** by the `SUPP
 
 ### `GetDirectoryContent` (0x05)
 
-Lists all entries in a directory (excluding `.` and `..`). An empty path enumerates drive roots on Windows (plus portable-device pseudo-roots, below); POSIX platforms list `/` (plus GVFS/udisks portable mounts on Linux), and UEFI lists the EFI volume root.
+Lists all entries in a directory (excluding `.` and `..`). An empty path enumerates drive roots on Windows (plus portable-device pseudo-roots, below); POSIX platforms list `/` (plus GVFS/udisks portable mounts on Linux), and UEFI lists the EFI volume root. A directory too big for one frame is sent **page by page** (below).
 
-- **Request**: `CHAR16[] directoryPath` (null-terminated UTF-16LE string; paths longer than 2047 UTF-16 units are rejected with `Fs_PathTooLong`)
-- **Response**: `UINT32 status` + `UINT32 entryCount` + `UINT32 formatWord (= 3)` + `entry[entryCount]` — compact variable-length entries (~26 bytes typical; the old fixed 553-byte layout is gone, and the C2 refuses it). The format word rides the frame IN-BAND (`X-Api-Version` stays 1): the C2 reads the u32 at offset 8 of the listing body (offset 12 of the raw reply — the [status][corrId] envelope prefix precedes it) and accepts only `3` — emit it verbatim.
+- **Request**: `CHAR16[] directoryPath` (null-terminated UTF-16LE string; paths longer than 2047 UTF-16 units are rejected with `Fs_PathTooLong`) + `UINT8 block` + its values, little-endian:
+
+  | Block | Then | Meaning |
+  |--------|------|---------|
+  | `1`    | `UINT32 maxEntries` | **OPEN** — start a listing; the reply is its first page, or the whole directory when it ended inside that page |
+  | `2`    | `UINT64 cursor`    | **NEXT** — the next page of an open listing |
+  | `3`    | `UINT64 cursor`    | **CLOSE** — release a listing before its end; the reply is `UINT32 status` alone |
+
+  A request without a block, with too few bytes for the one it names, or with a tag nothing knows, is malformed and answers `66` (`Command_Invalid`).
+
+- **Response**, the whole directory (it ended inside the OPEN's own page): `UINT32 status` + `UINT32 entryCount` + `UINT32 formatWord (= 3)` + `entry[entryCount]` — compact variable-length entries (~26 bytes typical; the old fixed 553-byte layout is gone, and the C2 refuses it). The format word rides the frame IN-BAND (`X-Api-Version` stays 1): the C2 reads the u32 at offset 8 of the listing body (offset 12 of the raw reply — the [status][corrId] envelope prefix precedes it) and accepts only `3` — emit it verbatim.
+- **Response**, one page: `UINT32 status` + `UINT32 entryCount` + `UINT32 formatWord (= 4)` + `UINT64 cursor` + `UINT32 flags` + `entry[entryCount]`. `flags` bit 0 says more entries follow; `cursor` names the listing on the NEXT.
+
+**Paging.** `maxEntries` is clamped to 1..65536 (the C2 asks for 16384). A page stops at that entry count, at 1 MiB of entries, or after 5 seconds of reading — whichever comes first *after at least one entry*, so a slow phone (one COM round trip per object) never outruns the reply and a listing always advances. The agent keeps at most **4 listings open** — a directory handle left open would keep a removable volume from ejecting — and closes one when it ends, on CLOSE, on any read error, after 120 seconds without a request, when a fifth listing needs its slot (the one read longest ago goes), and whenever the WebSocket session ends. A NEXT for a cursor the agent no longer holds answers `66`. A page cut exactly at its entry limit cannot know the directory ended: a listing that fills its last page is ended by one more, empty, page. `paged_listing.h` writes the pages and `listing_cursors.h` holds the open listings (`src/platform/fs/`).
 
 **Error responses carry a detail tail.** Any filesystem command that fails responds with `UINT32 status (=1)` + `UINT32 errorCode` (8 bytes), where `errorCode` is a **platform-independent `ErrorCodes` value** — the beacon classifies its own OS error (errno / NTSTATUS / EFI status) at the failure site into a stable cause code, so consumers never need per-OS code tables: `67` = access denied (`Fs_AccessDenied`), `68` = path not found (`Fs_PathNotFound`), `69` = device/volume removed (`Fs_DeviceGone`), plus the existing failure-site codes (e.g. `59` = path too long, `66` = malformed command, `50` = open failed) when no more specific cause applies. Success responses are unchanged; older C2 parsers stop at the status word and ignore the tail. A listing that fails mid-iteration (volume removed, access revoked) is returned as an error, never as a truncated success.
 

@@ -154,7 +154,7 @@ Portable abstractions over the kernel layer. One API, multiple implementations.
 
 **Console** (`src/platform/console/`): 6 files — Printf-style output via direct syscalls (POSIX write(), Windows ZwWriteFile, UEFI OutputString).
 
-**Filesystem** (`src/platform/fs/`): 18 files — File, Directory, DirectoryIterator, Path with POSIX/Windows/UEFI backends. RAII handles, move-only.
+**Filesystem** (`src/platform/fs/`): 28 files — File, Directory, DirectoryIterator, Path, WireListing (listing encoder), PagedListing + ListingCursors (paged listings) with POSIX/Windows/UEFI backends. RAII handles, move-only.
 
 **Socket** (`src/platform/socket/`): 4 files — TCP with POSIX BSD sockets, Windows AFD IOCTLs, UEFI TCP4/TCP6. Non-blocking connect with timeout.
 

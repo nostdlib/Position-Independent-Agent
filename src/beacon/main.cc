@@ -317,6 +317,9 @@ INT32 start()
             LOG_INFO("Response sent successfully for command %s (%u bytes)", CommandTypeName(commandType), (UINT32)responseLength);
         }
 
+        // The panel's listing cursors died with the session: no directory handle
+        // stays open into the reconnect (a removable volume could not eject).
+        context.listingCursors.CloseAll();
         LOG_WARNING("WebSocket session ended after %u messages, will attempt reconnection", messageCount);
     }
     return 1;

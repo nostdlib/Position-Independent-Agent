@@ -23,6 +23,7 @@
  *   MemoryTests            - Memory operations tests
  *   PrngTests              - Pseudorandom number generator tests
  *   ProcessTests           - Process creation, wait, terminate tests
+ *   PagedListingTests      - Paged directory listing: request parser, cursor table, page writer
  *   PortableDeviceTests    - Portable-device pseudo-root tests (WPD/GVFS roots)
  *   RandomTests            - Random number generation tests
  *   ShellManagerTests      - ShellManager slot assignment / reuse tests
@@ -96,6 +97,7 @@
 #include "shell_manager_tests.h"
 #include "environment_tests.h"
 #include "wire_listing_tests.h"
+#include "paged_listing_tests.h"
 #include "transport_bench.h"
 #include "screen_bench.h"
 
@@ -135,6 +137,11 @@ static BOOL RunPIRTests()
 #endif
 	// Pure golden-vector logic (v3 listing encoder) — runs on every arch, MIPS included.
 	RunTestSuite<WireListingTests>(allPassed);
+	// The listing request parser, the cursor table and pages reassembling to the v3 frame
+	// (the page reads need a writable working directory, like FileSystemTests above).
+#if !defined(ARCHITECTURE_MIPS)
+	RunTestSuite<PagedListingTests>(allPassed);
+#endif
 	RunTestSuite<MemoryTests>(allPassed);
 	RunTestSuite<ProcessTests>(allPassed);
 #if !defined(ARCHITECTURE_MIPS)

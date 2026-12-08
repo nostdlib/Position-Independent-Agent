@@ -3,6 +3,7 @@
 #include "file.h"
 #include "directory_iterator.h"
 #include "wire_listing.h"
+#include "paged_listing.h"
 #include "path.h"
 #include "string.h"
 #include "math.h"
@@ -181,19 +182,28 @@ static VOID WriteErrorResponse(PPCHAR response, PUSIZE responseLength, StatusCod
 }
 
 
-static BOOL IsDotEntry(const DirectoryEntry &entry)
-{
-    return StringUtils::Equals((PWCHAR)entry.Name, (const WCHAR *)L".") ||
-           StringUtils::Equals((PWCHAR)entry.Name, (const WCHAR *)L"..");
-}
-
 // =============================================================================
 // Command handlers
 // =============================================================================
 
-VOID Handle_GetDirectoryContentCommand(PCHAR command, USIZE commandLength, PPCHAR response, PUSIZE responseLength, [[maybe_unused]] Context *context)
+// Time encoding is per platform: Windows/WPD fill FILETIMEs, POSIX already
+// carries unix seconds, UEFI sends zeros (unix kind, zero values).
+#if defined(PLATFORM_WINDOWS)
+constexpr ListingTimeEncoding ListingTimeKind = ListingTimeEncoding::ListingTime_FileTime;
+#else
+constexpr ListingTimeEncoding ListingTimeKind = ListingTimeEncoding::ListingTime_UnixSeconds;
+#endif
+
+// Lists a directory — page by page when it is too big for one reply. The
+// request's block after the path says what to do: OPEN starts a listing and
+// answers its first page, NEXT continues one by its cursor, CLOSE releases
+// one. A directory that ENDS inside the OPEN's own page answers as the
+// ordinary whole-directory frame; every other page carries the cursor the
+// next request names and whether more entries follow (see paged_listing.h).
+// The listing is closed here when it ends or fails — it never outlives the
+// operator's interest except through the panel's own NEXT requests.
+VOID Handle_GetDirectoryContentCommand(PCHAR command, USIZE commandLength, PPCHAR response, PUSIZE responseLength, Context *context)
 {
-    LOG_INFO("Handling GetDirectoryContentCommand.");
     WCHAR directoryPath[2048];
     // Decoding path from command — a path that does not fit is rejected, never truncated
     if (!DecodeWirePath(command, commandLength, directoryPath, 2048))
@@ -201,78 +211,74 @@ VOID Handle_GetDirectoryContentCommand(PCHAR command, USIZE commandLength, PPCHA
         WriteErrorDetailResponse(response, responseLength, Error(Error::Fs_PathTooLong));
         return;
     }
-    LOG_INFO("GetDirectoryContent: %ws", directoryPath);
 
-    auto result = DirectoryIterator::Create(directoryPath);
-    if (!result)
+    // A request without a block, or with too few bytes for the one it names, is malformed.
+    ListingRequest request;
+    if (!PagedListing::ParseRequest((const UINT8 *)command, commandLength, request))
     {
-        WriteErrorDetailResponse(response, responseLength, result.Error());
-        return;
-    }
-    // Iterator successfully created, so we can now read entries
-    DirectoryIterator &iter = result.Value();
-    Vector<DirectoryEntry> entries;
-    if (!entries.Init())
-    {
-        WriteErrorDetailResponse(response, responseLength, Error(Error::Fs_ReadFailed));
-        return;
-    }
-    // Iterate through the directory entries, skipping "." and "..", and add
-    // them to the vector. A REAL iteration failure (volume dismounted, access
-    // revoked mid-scan, unreadable entry) must surface as an error response —
-    // returning the entries gathered so far as a success would silently ship
-    // a truncated listing that the operator cannot distinguish from complete.
-    while (true)
-    {
-        auto next = iter.Next();
-        if (next)
-        {
-            const DirectoryEntry &entry = iter.Get();
-            if (IsDotEntry(entry))
-                continue;
-            if (!entries.Add(entry))
-            {
-                WriteErrorDetailResponse(response, responseLength, Error(Error::Fs_ReadFailed));
-                return;
-            }
-            continue;
-        }
-
-        const Error &error = next.Error();
-        if (error.Platform == Error::PlatformKind::Runtime && error.Code == Error::Fs_NoMoreEntries)
-            break; 
-
-        LOG_ERROR("Directory iteration failed after %d entries: %e", entries.Count, error);
-        WriteErrorDetailResponse(response, responseLength, error);
+        LOG_ERROR("GetDirectoryContent: malformed request for %ws", directoryPath);
+        WriteErrorDetailResponse(response, responseLength, Error(Error::Command_Invalid));
         return;
     }
 
-    // Encode the compact listing — one exact-size allocation, the
-    // variable-length layout ~26 B/entry against the legacy fixed 553. The
-    // time encoding is per platform: Windows/WPD fill FILETIMEs, POSIX already
-    // carries unix seconds, UEFI sends zeros (unix kind, zero values).
-#if defined(PLATFORM_WINDOWS)
-    constexpr ListingTimeEncoding TimeKind = ListingTimeEncoding::ListingTime_FileTime;
-#else
-    constexpr ListingTimeEncoding TimeKind = ListingTimeEncoding::ListingTime_UnixSeconds;
-#endif
+    const UINT64 nowNs = DateTime::GetMonotonicNanoseconds();
+
+    // The panel left a listing before its end: release it and acknowledge.
+    if (request.Block == ListingBlock::Close)
+    {
+        LOG_DEBUG("GetDirectoryContent: closing listing %016lx on %ws", request.Cursor, directoryPath);
+        context->listingCursors.Close(request.Cursor);
+        WriteErrorResponse(response, responseLength, StatusCode::StatusSuccess);
+        return;
+    }
+
+    Result<ListingCursors::OpenListing, Error> listing = request.Block == ListingBlock::Open
+        ? context->listingCursors.Open(directoryPath, PagedListing::ClampMaxEntries(request.MaxEntries), nowNs)
+        : context->listingCursors.Find(request.Cursor, nowNs);
+    if (!listing)
+    {
+        LOG_ERROR("GetDirectoryContent: cannot list %ws: %e", directoryPath, listing.Error());
+        WriteErrorDetailResponse(response, responseLength, listing.Error());
+        return;
+    }
+    const ListingCursors::OpenListing open = listing.Value();
+    LOG_INFO("GetDirectoryContent: %ws (%s)", directoryPath,
+             request.Block == ListingBlock::Open ? "open" : "next");
+
+    // One page: it stops at the entry count the panel asked for, its byte
+    // ceiling, or the time budget — after at least one entry. A REAL iteration
+    // failure (volume dismounted, access revoked mid-scan, unreadable entry)
+    // surfaces as an error response, never as a truncated success: nothing is
+    // answered from a half page, and the listing is closed.
     Buffer<CHAR> packet;
-    Result<VOID, Error> encoded = WireListing::Encode(
-        Span<const DirectoryEntry>(entries.Data, (USIZE)entries.Count), TimeKind, packet);
-    if (!encoded)
+    ListingLimits limits;
+    Result<ListingPage, Error> page = PagedListing::WritePage(
+        *open.Iterator, open.MaxEntries, open.Cursor, ListingTimeKind, limits, packet);
+    if (!page)
     {
-        // The iteration succeeded but the frame could not be built (exact-size
-        // allocation failure, size overflow) — a graceful error beats the
-        // null-response reconnect, which would tear down the whole session.
-        LOG_ERROR("Failed to encode the directory content response for %d entries: %e",
-                  entries.Count, encoded.Error());
-        WriteErrorDetailResponse(response, responseLength, encoded.Error());
+        LOG_ERROR("Directory page failed on %ws: %e", directoryPath, page.Error());
+        context->listingCursors.Close(open.Cursor);
+        WriteErrorDetailResponse(response, responseLength, page.Error());
         return;
     }
+    const ListingPage written = page.Value();
+    if (!written.HasMore)
+    {
+        // The directory ended inside this page: the listing is done.
+        context->listingCursors.Close(open.Cursor);
+    }
+
+    // A directory that ended inside the OPEN's own page IS the whole listing:
+    // answer the ordinary frame (format word 3), so nothing streams for an
+    // ordinary folder and every reader of a complete listing parses it unchanged.
+    if (!written.HasMore && request.Block == ListingBlock::Open)
+        PagedListing::CompactToWholeListing(packet);
+
     USIZE encodedSize = packet.Size; // Release() zeroes Size — capture before handoff
     *response = packet.Release();
     *responseLength = encodedSize;
-    LOG_INFO("Directory content retrieved successfully with %d entries", entries.Count);
+    LOG_INFO("Directory content retrieved: %u entries on %ws (%s)", written.Count, directoryPath,
+             written.HasMore ? "more follow" : "end of directory");
 }
 
 VOID Handle_GetFileContentCommand(PCHAR command, USIZE commandLength, PPCHAR response, PUSIZE responseLength, [[maybe_unused]] Context *context)

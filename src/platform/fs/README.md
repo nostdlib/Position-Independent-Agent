@@ -161,6 +161,12 @@ Entries are real paths with a trailing `/` (e.g. `/run/user/1000/gvfs/mtp:host=.
 
 macOS, iOS, UEFI, Solaris, FreeBSD, Android: out of scope — no portable-device roots are collected and the root listing is unchanged.
 
+## Paged Directory Listings
+
+`WireListing` (`wire_listing.h`) encodes a whole directory into one exact-size frame — format word 3. A directory too big for one frame goes out **page by page** instead (`paged_listing.h`): `PagedListing::WritePage` reads entries straight from a `DirectoryIterator` into a bounded page — the entry count the C2 asked for (clamped to 1..65536), 1 MiB of entries or 5 seconds of reading, whichever comes first *after at least one entry* — through the same `WireListing::AppendEntry` the whole-frame encoder uses, so a page's entry bytes are that frame's. The page header is `[status][count][format 4][cursor][flags]`; `flags` bit 0 says more entries follow. An OPEN whose page reaches the clean end is compacted into the ordinary frame (`CompactToWholeListing`), so nothing streams for an ordinary folder. A page cut at its limit cannot see the end: a listing that fills its last page is ended by one more, empty, page. A read error mid-page is an error, never a truncated page.
+
+The iterators behind the cursors are `ListingCursors` (`listing_cursors.h`): four slots, each an iterator constructed in place (the iterator is move-only and stack-only), a random 64-bit id and a last-used stamp. A listing closes when it ends, on CLOSE, on any read error, after 120 s without a request, when a fifth OPEN needs its slot (the one read longest ago goes), and at the end of every WebSocket session. `PagedListing::ParseRequest` reads the request's block; both headers live here, not in the beacon, so the test binary compiles and tests them.
+
 ## Path Manipulation
 
 All `Path` methods are `static constexpr` — no heap allocations, no syscalls. Platform separator (`/` vs `\`) is a compile-time constant:
