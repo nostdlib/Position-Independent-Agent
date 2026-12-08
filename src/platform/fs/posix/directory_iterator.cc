@@ -40,11 +40,25 @@ constexpr UINT32 FSTATAT_NOFOLLOW = 0x200;
 #endif
 
 // fstatat errno of an entry unlinked between getdents and the stat. EACCES is a
-// directory without search permission (the names are still data). Every other
-// errno (EIO, ENOTCONN, ESTALE… — the device was yanked or its filesystem died)
-// fails the listing instead of shipping the entry with zeroed metadata.
+// directory without search permission (the names are still data); ENOSYS, where
+// it can happen (Linux family, see below), a kernel with no fstatat at all.
+// Every other errno (EIO, ENOTCONN, ESTALE… — the device was yanked or its
+// filesystem died) fails the listing instead of shipping the entry with zeroed
+// metadata.
 constexpr UINT32 STAT_ENOENT = 2;
 constexpr UINT32 STAT_EACCES = 13;
+
+#if defined(PLATFORM_LINUX) || defined(PLATFORM_ANDROID) || defined(PLATFORM_SOLARIS)
+// Linux riscv32 is the one target whose kernel implements no stat-family
+// syscall (its ABI kept only statx): fstatat answers ENOSYS for every entry
+// there, which must keep the names as before instead of failing every listing.
+constexpr UINT32 STAT_ENOSYS = 38;
+#if defined(ARCHITECTURE_RISCV32) && (defined(PLATFORM_LINUX) || defined(PLATFORM_ANDROID))
+constexpr BOOL KERNEL_HAS_FSTATAT = false;
+#else
+constexpr BOOL KERNEL_HAS_FSTATAT = true;
+#endif
+#endif
 
 // =============================================================================
 // DirectoryIterator Implementation
@@ -292,7 +306,7 @@ Result<VOID, Error> DirectoryIterator::Next()
 				bufferPosition += d->Reclen;
 				continue;
 			}
-			else if ((UINT32)(-statResult) != STAT_EACCES)
+			else if ((UINT32)(-statResult) != STAT_EACCES && (KERNEL_HAS_FSTATAT || (UINT32)(-statResult) != STAT_ENOSYS))
 			{
 				// The filesystem stopped answering (device yanked, FUSE backend
 				// dead): fail the listing — zeroed entries shipped as success
@@ -301,7 +315,8 @@ Result<VOID, Error> DirectoryIterator::Next()
 			}
 			else
 			{
-				// No search permission on the directory: the names are still data.
+				// No search permission on the directory, or no stat syscall on
+				// this kernel (riscv32): the names are still data.
 				// Keep the entry with zeroed metadata, classified loss-averse — a
 				// directory mislabeled as a file silently skips a whole subtree,
 				// while a file mislabeled as a directory only costs one listing
