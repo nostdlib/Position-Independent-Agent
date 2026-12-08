@@ -37,8 +37,12 @@ public:
 		RunTest(allPassed, &TestCreateFilesInDirectories, "Create files in directories");
 		RunTest(allPassed, &TestWriteReadContent, "Write and read file content");
 		RunTest(allPassed, &TestFileExistence, "File existence checks");
+		RunTest(allPassed, &TestCaseInsensitiveOpen, "Case-insensitive open");
+		RunTest(allPassed, &TestReadSharesAnOpenWriter, "Read shares an open writer");
 		RunTest(allPassed, &TestDirectoryIteration, "Directory iteration");
 		RunTest(allPassed, &TestEmptyDirectoryIteration, "Empty directory iteration");
+		RunTest(allPassed, &TestVanishedEntriesSkipped, "Vanished entries skipped");
+		RunTest(allPassed, &TestUnsearchableDirectoryKeepsNames, "Unsearchable directory keeps names");
 		RunTest(allPassed, &TestIterationErrorSeparation, "Iteration error separation");
 		RunTest(allPassed, &TestUtf8RoundTripConversion, "UTF-8 lossless conversion round-trip");
 		RunTest(allPassed, &TestLosslessFilenames, "Lossless filename round-trip");
@@ -818,6 +822,387 @@ private:
 		}
 
 		return (BOOL)RmDir(L"empty_dir");
+	}
+
+	// Windows resolves a path case-insensitively on open and on the existence
+	// check alike, as the directory listing always did: a parent typed in
+	// another case (e:\dcim) lists fine, so its files must open and exist too.
+	// Without the flag NTFS answers each component case-SENSITIVELY.
+	static BOOL TestCaseInsensitiveOpen()
+	{
+#if defined(PLATFORM_WINDOWS)
+		if (!MkDir(L"CaseDir"))
+		{
+			LOG_ERROR("Failed to create CaseDir");
+			return false;
+		}
+		if (!CreateEmptyFile(L"CaseDir\\CaseFile.txt"))
+		{
+			LOG_ERROR("Failed to create CaseFile.txt");
+			(VOID)RmDir(L"CaseDir");
+			return false;
+		}
+
+		BOOL ok = true;
+		if (!PathExists(L"casedir\\casefile.txt"))
+		{
+			LOG_ERROR("File::Exists must resolve a path given in another case");
+			ok = false;
+		}
+
+		if (ok)
+		{
+			auto openResult = OpenTestFile(L"casedir\\CASEFILE.TXT", File::ModeRead);
+			if (!openResult)
+			{
+				LOG_ERROR("File::Open must resolve a path given in another case (error: %e)", openResult.Error());
+				ok = false;
+			}
+			else
+			{
+				openResult.Value().Close();
+			}
+		}
+
+		if (ok)
+		{
+			// The listing of that same lower-cased parent still names the file
+			// with its REAL case — the name an open must also accept.
+			WCHAR dirPath[128];
+			BuildTestPath(L"CASEDIR", Span<WCHAR>(dirPath));
+			auto iterResult = DirectoryIterator::Create(dirPath);
+			if (!iterResult)
+			{
+				LOG_ERROR("Failed to list CASEDIR (error: %e)", iterResult.Error());
+				ok = false;
+			}
+			else
+			{
+				DirectoryIterator &iter = iterResult.Value();
+				BOOL sawRealName = false;
+				while (iter.Next())
+				{
+					if (StringUtils::Equals(iter.Get().Name, L"CaseFile.txt"))
+						sawRealName = true;
+				}
+				iter.Close();
+				if (!sawRealName)
+				{
+					LOG_ERROR("The listing of CASEDIR does not name CaseFile.txt");
+					ok = false;
+				}
+			}
+		}
+
+		(VOID)RmFile(L"CaseDir\\CaseFile.txt");
+		return (BOOL)RmDir(L"CaseDir") && ok;
+#else
+		LOG_INFO("Case-insensitive open skipped (Windows-only: POSIX paths are case-sensitive)");
+		return true;
+#endif
+	}
+
+	// A read-only open shares the file with a writer: a document open in its
+	// application, or a file still being copied onto removable media, must stay
+	// readable. The writer's handle is kept OPEN while the reader opens — before
+	// the share-mode change a reader asking for FILE_SHARE_READ alone was
+	// refused with a sharing violation against the writer's access.
+	static BOOL TestReadSharesAnOpenWriter()
+	{
+		auto writerResult = OpenTestFile(L"shared_writer.txt",
+										 File::ModeCreate | File::ModeWrite | File::ModeTruncate);
+		if (!writerResult)
+		{
+			LOG_ERROR("Failed to open shared_writer.txt for writing");
+			return false;
+		}
+		File &writer = writerResult.Value();
+
+		const CHAR payload[] = "still being written";
+		constexpr USIZE payloadLen = sizeof(payload) - 1;
+		auto writeResult = writer.Write(Span<const UINT8>((const UINT8 *)payload, payloadLen));
+		if (!writeResult)
+		{
+			LOG_ERROR("Write to shared_writer.txt failed (error: %e)", writeResult.Error());
+			writer.Close();
+			(VOID)RmFile(L"shared_writer.txt");
+			return false;
+		}
+		if (writeResult.Value() != payloadLen)
+		{
+			LOG_ERROR("Write to shared_writer.txt: expected %u bytes, got %u", (UINT32)payloadLen, writeResult.Value());
+			writer.Close();
+			(VOID)RmFile(L"shared_writer.txt");
+			return false;
+		}
+
+		auto readerResult = OpenTestFile(L"shared_writer.txt", File::ModeRead);
+		if (!readerResult)
+		{
+			LOG_ERROR("Read-only open refused while a writer holds the file (error: %e)", readerResult.Error());
+			writer.Close();
+			(VOID)RmFile(L"shared_writer.txt");
+			return false;
+		}
+		File &reader = readerResult.Value();
+
+		CHAR buffer[32];
+		Memory::Zero(buffer, sizeof(buffer));
+		BOOL ok = true;
+		auto readResult = reader.Read(Span<UINT8>((UINT8 *)buffer, payloadLen));
+		if (!readResult)
+		{
+			LOG_ERROR("Read past an open writer failed (error: %e)", readResult.Error());
+			ok = false;
+		}
+		else if (readResult.Value() != payloadLen)
+		{
+			LOG_ERROR("Read past an open writer: expected %u bytes, got %u", (UINT32)payloadLen, readResult.Value());
+			ok = false;
+		}
+		else
+		{
+			for (USIZE i = 0; i < payloadLen; i++)
+			{
+				if (buffer[i] != payload[i])
+				{
+					LOG_ERROR("Content mismatch at index %llu", (UINT64)i);
+					ok = false;
+					break;
+				}
+			}
+		}
+
+		reader.Close();
+		writer.Close();
+		return (BOOL)RmFile(L"shared_writer.txt") && ok;
+	}
+
+	// An entry unlinked between getdents and its stat must not ship as a
+	// zeroed ghost: the iterator drops it and continues with the next entry.
+	// Not assertable on Linux/Android riscv32: that kernel has no fstatat
+	// (statx only), so the iterator keeps the buffered names as they are.
+	static BOOL TestVanishedEntriesSkipped()
+	{
+#if (defined(PLATFORM_LINUX) || defined(PLATFORM_ANDROID) || defined(PLATFORM_MACOS) || defined(PLATFORM_IOS) || defined(PLATFORM_FREEBSD) || defined(PLATFORM_SOLARIS)) && !(defined(ARCHITECTURE_RISCV32) && (defined(PLATFORM_LINUX) || defined(PLATFORM_ANDROID)))
+		if (!MkDir(L"vanish_dir"))
+		{
+			LOG_ERROR("Failed to create vanish_dir");
+			return false;
+		}
+		BOOL created = CreateEmptyFile(L"vanish_dir\\a.txt");
+		created = CreateEmptyFile(L"vanish_dir\\b.txt") && created;
+		created = CreateEmptyFile(L"vanish_dir\\c.txt") && created;
+
+		WCHAR dirPath[128];
+		BuildTestPath(L"vanish_dir", Span<WCHAR>(dirPath));
+
+		// getdents order is filesystem-specific — learn it from a full pass.
+		WCHAR order[3][64];
+		INT32 count = 0;
+		BOOL ok = created;
+		auto learn = DirectoryIterator::Create(dirPath);
+		if (!learn)
+		{
+			LOG_ERROR("Failed to create DirectoryIterator for vanish_dir");
+			ok = false;
+		}
+		else
+		{
+			DirectoryIterator &iter = learn.Value();
+			while (iter.Next())
+			{
+				const DirectoryEntry &entry = iter.Get();
+				if (entry.Name[0] == L'.')
+					continue; // "." and ".."
+				if (count >= 3)
+					break;
+				USIZE k = 0;
+				for (; k < 63 && entry.Name[k] != 0; k++)
+					order[count][k] = entry.Name[k];
+				order[count][k] = 0;
+				count++;
+			}
+		}
+		if (count != 3)
+		{
+			LOG_ERROR("Vanished entries: expected 3 entries, saw %d", count);
+			ok = false;
+		}
+
+		if (ok)
+		{
+			auto createResult = DirectoryIterator::Create(dirPath);
+			if (!createResult)
+			{
+				LOG_ERROR("Failed to create a fresh DirectoryIterator for vanish_dir");
+				ok = false;
+			}
+			else
+			{
+				DirectoryIterator &iter = createResult.Value();
+				BOOL sawFirst = false;
+				while (iter.Next())
+				{
+					if (iter.Get().Name[0] == L'.')
+						continue;
+					sawFirst = StringUtils::Equals((PWCHAR)iter.Get().Name, order[0]);
+					break;
+				}
+
+				// The first file is consumed; unlink the one getdents serves next.
+				WCHAR victim[160];
+				USIZE vl = BuildTestPath(L"vanish_dir", Span<WCHAR>(victim));
+				victim[vl++] = L'/';
+				USIZE k = 0;
+				for (; order[1][k] != 0; k++)
+					victim[vl + k] = order[1][k];
+				victim[vl + k] = 0;
+
+				if (!sawFirst || !File::Delete((PCWCHAR)victim))
+				{
+					LOG_ERROR("Vanished entries: first entry out of order, or the delete failed");
+					ok = false;
+				}
+				else
+				{
+					// The vanished entry must be skipped and the survivor served.
+					BOOL sawSurvivor = false;
+					BOOL sawGhost = false;
+					BOOL cleanEnd = false;
+					while (true)
+					{
+						auto next = iter.Next();
+						if (next)
+						{
+							const WCHAR *n = (PWCHAR)iter.Get().Name;
+							if (n[0] == L'.')
+								continue;
+							if (StringUtils::Equals((PWCHAR)n, order[1]))
+								sawGhost = true;
+							else if (StringUtils::Equals((PWCHAR)n, order[2]))
+								sawSurvivor = true;
+							continue;
+						}
+						cleanEnd = next.Error().Platform == Error::PlatformKind::Runtime
+								   && next.Error().Code == Error::Fs_NoMoreEntries;
+						break;
+					}
+					if (!sawSurvivor || sawGhost || !cleanEnd)
+					{
+						LOG_ERROR("Vanished entries: survivor=%d ghost=%d cleanEnd=%d", sawSurvivor, sawGhost, cleanEnd);
+						ok = false;
+					}
+				}
+			}
+		}
+
+		(VOID)RmFile(L"vanish_dir\\a.txt");
+		(VOID)RmFile(L"vanish_dir\\b.txt");
+		(VOID)RmFile(L"vanish_dir\\c.txt");
+		return (BOOL)RmDir(L"vanish_dir") && ok;
+#else
+		LOG_INFO("TestVanishedEntriesSkipped skipped (no stat to report the vanished entry)");
+		return true;
+#endif
+	}
+
+	// A directory the agent can list but not search (no x bit): every stat answers
+	// EACCES. That is a permission, not a dead filesystem — the names are still
+	// data, so the listing keeps them with zeroed metadata instead of failing.
+	static BOOL TestUnsearchableDirectoryKeepsNames()
+	{
+#if defined(PLATFORM_LINUX) && defined(TEST_HAS_DIR_SYSCALLS)
+		if (!MkDir(L"noaccess_dir"))
+		{
+			LOG_ERROR("Failed to create noaccess_dir");
+			return false;
+		}
+		BOOL created = CreateEmptyFile(L"noaccess_dir/a.txt");
+		created = CreateEmptyFile(L"noaccess_dir/b.txt") && created;
+
+		const CHAR rawDir[] = {'t', 'e', 's', 't', '_', 'i', 'o', '_', 'r', 'o', 'o', 't', '/',
+							   'n', 'o', 'a', 'c', 'c', 'e', 's', 's', '_', 'd', 'i', 'r', '\0'};
+		const CHAR rawA[] = "test_io_root/noaccess_dir/a.txt";
+		const CHAR rawB[] = "test_io_root/noaccess_dir/b.txt";
+		auto cleanup = [&]()
+		{
+			(VOID)System::Call(TEST_SYS_FCHMODAT, (USIZE)-100, (USIZE)rawDir, 0755, 0);
+			(VOID)System::Call(TEST_SYS_UNLINKAT, (USIZE)-100, (USIZE)rawA, 0);
+			(VOID)System::Call(TEST_SYS_UNLINKAT, (USIZE)-100, (USIZE)rawB, 0);
+			(VOID)RmDir(L"noaccess_dir");
+		};
+		if (!created)
+		{
+			LOG_ERROR("Failed to create the fixture files");
+			cleanup();
+			return false;
+		}
+
+		SSIZE rc = System::Call(TEST_SYS_FCHMODAT, (USIZE)-100, (USIZE)rawDir, 0644, 0);
+		if (rc != 0)
+		{
+			LOG_ERROR("fchmodat failed (rc=%lld)", (INT64)rc);
+			cleanup();
+			return false;
+		}
+		// Creating inside needs w+x, which 0644 withholds from the owner: success
+		// means the permission is not enforced for this process (root) — nothing
+		// to assert.
+		if (MkDir(L"noaccess_dir/probe"))
+		{
+			(VOID)RmDir(L"noaccess_dir/probe");
+			cleanup();
+			return true;
+		}
+
+		WCHAR dirPath[128];
+		BuildTestPath(L"noaccess_dir", Span<WCHAR>(dirPath));
+		BOOL sawA = false;
+		BOOL sawB = false;
+		BOOL metadataZeroed = true;
+		INT32 listed = 0;
+		BOOL cleanEnd = false;
+		auto createResult = DirectoryIterator::Create(dirPath);
+		if (!createResult)
+		{
+			LOG_ERROR("Failed to create DirectoryIterator for noaccess_dir");
+			cleanup();
+			return false;
+		}
+		DirectoryIterator &iter = createResult.Value();
+		while (true)
+		{
+			auto next = iter.Next();
+			if (next)
+			{
+				const DirectoryEntry &entry = iter.Get();
+				if (entry.Name[0] == L'.')
+					continue; // "." and ".."
+				listed++;
+				if (StringUtils::Equals(entry.Name, L"a.txt"))
+					sawA = true;
+				else if (StringUtils::Equals(entry.Name, L"b.txt"))
+					sawB = true;
+				if (entry.Size != 0 || entry.LastModifiedTime != 0)
+					metadataZeroed = false;
+				continue;
+			}
+			cleanEnd = next.Error().Platform == Error::PlatformKind::Runtime
+					   && next.Error().Code == Error::Fs_NoMoreEntries;
+			break;
+		}
+		cleanup();
+
+		if (!sawA || !sawB || !metadataZeroed || !cleanEnd || listed != 2)
+		{
+			LOG_ERROR("Unsearchable directory: a=%d b=%d zeroed=%d cleanEnd=%d listed=%d", sawA, sawB, metadataZeroed, cleanEnd, listed);
+			return false;
+		}
+		return true;
+#else
+		return true; // raw-syscall fixture — Linux with the *at syscall numbers only
+#endif
 	}
 
 	// A REAL open/iteration failure must be distinguishable from the clean-end

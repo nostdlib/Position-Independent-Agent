@@ -74,6 +74,8 @@ The code uses hardcoded offsets instead of a `struct stat` definition (which wou
 
 This avoids any dependency on system headers while correctly parsing the stat buffer on each platform.
 
+An `fstatat` that fails with `ENOENT` means the entry was unlinked between `getdents` and the stat — the entry is skipped. `EACCES` means the directory can be listed but not searched; `ENOSYS` means the kernel has no `fstatat` at all (Linux riscv32 — its ABI kept only `statx`). The names are still data in both cases, so those entries ship with zeroed metadata and a loss-averse type guess. Any other error (EIO, ENOTCONN, ESTALE — removable media yanked, a FUSE backend that died) fails the whole iteration, so the caller answers an error instead of a listing of zeroed entries.
+
 ### Solaris: No `d_type` Field
 
 Solaris `dirent` lacks a `d_type` field (unlike Linux/BSD). To determine if an entry is a file or directory, a **separate `fstatat` call is required for every entry** — making Solaris directory iteration significantly more expensive than other platforms.
