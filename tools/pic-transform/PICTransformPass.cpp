@@ -25,6 +25,7 @@
 #include "llvm/IR/InlineAsm.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/Module.h"
+#include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/TargetParser/Triple.h"
 
@@ -313,7 +314,8 @@ namespace
   /// read a constant that this pass moved into that frame: every call taking
   /// \p V, directly or through the value that hands it on (phi, select, cast,
   /// GEP, an aggregate or vector built from it or an element taken out), becomes
-  /// a plain call.
+  /// a plain call. A `musttail` call cannot give up its marker, so for it no
+  /// valid relocation exists: one that reads \p V by any path stops the pass.
   static void demoteTailCallsReading(Value *V)
   {
     SmallPtrSet<Value *, 16> Seen;
@@ -328,12 +330,15 @@ namespace
         {
           for (const Use &A : CI->args())
           {
-            if (A.get() == Cur)
-            {
-              if (CI->getTailCallKind() == CallInst::TCK_Tail)
-                CI->setTailCallKind(CallInst::TCK_NoTail);
-              break;
-            }
+            if (A.get() != Cur)
+              continue;
+            if (CI->getTailCallKind() == CallInst::TCK_MustTail)
+              report_fatal_error(
+                  "pic-transform: a musttail call in '" + CI->getFunction()->getName() +
+                  "' reads a constant this pass moves to the stack; it cannot be relocated");
+            if (CI->getTailCallKind() == CallInst::TCK_Tail)
+              CI->setTailCallKind(CallInst::TCK_NoTail);
+            break;
           }
           continue;
         }
@@ -343,16 +348,6 @@ namespace
           Pending.push_back(U);
       }
     }
-  }
-
-  /// A `musttail` call cannot give up its marker, so it may not take a constant
-  /// this pass would move into the caller's frame: such a use keeps the global,
-  /// and the remaining-globals report names it.
-  static bool useFeedsMustTailCall(const Use &U)
-  {
-    auto *CI = dyn_cast<CallInst>(U.getUser());
-    return CI && CI->isArgOperand(&U) &&
-           CI->getTailCallKind() == CallInst::TCK_MustTail;
   }
 
   /// Recursively rebuild a Constant as instructions, replacing every occurrence
@@ -479,8 +474,6 @@ namespace
 
     for (auto &UI : Uses)
     {
-      if (useFeedsMustTailCall(*UI.U))
-        continue;
       if (!UI.OuterC)
       {
         // Direct instruction use — just swap in the alloca.
@@ -563,8 +556,6 @@ namespace
 
     for (auto &UI : Uses)
     {
-      if (useFeedsMustTailCall(*UI.U))
-        continue;
       if (!UI.OuterC)
       {
         UI.U->set(Alloca);
