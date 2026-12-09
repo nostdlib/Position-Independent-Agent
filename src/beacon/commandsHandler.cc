@@ -25,10 +25,15 @@
 /// already permits (reads may return fewer bytes than asked — EOF does).
 constexpr UINT64 MAX_FILE_CHUNK_SIZE = 16 * 1024 * 1024;
 
+// The widest path any handler decodes (its WCHAR directoryPath buffer).
+constexpr USIZE MaxWirePathUnits = 2048;
+
 // Decodes a NUL-terminated CHAR16 path from the command buffer into the
 // handler's wide path buffer, normalizing separators. Returns false when the
 // path does not fit the buffer — truncating it would silently target the
 // WRONG directory, so the caller must refuse the command instead.
+// The payload starts at an odd address (after [opcode][corrId]), so its units
+// are read byte by byte into an aligned copy, never loaded in place.
 static BOOL DecodeWirePath(PCHAR command, USIZE commandLength, WCHAR *widePath, USIZE widePathSize)
 {
     if (commandLength < sizeof(CHAR16))
@@ -37,22 +42,26 @@ static BOOL DecodeWirePath(PCHAR command, USIZE commandLength, WCHAR *widePath, 
         return false;
     }
 
-    PCCHAR16 wirePath = (PCCHAR16)(command);
+    const UINT8 *bytes = (const UINT8 *)command;
     USIZE maxChar16 = commandLength / sizeof(CHAR16);
     USIZE wireLen = 0;
-    while (wireLen < maxChar16 && wirePath[wireLen] != 0)
+    while (wireLen < maxChar16 && (bytes[wireLen * 2] | bytes[wireLen * 2 + 1]) != 0)
         wireLen++;
 
     // Overflow check BEFORE converting: a wire path longer than the buffer
     // would be silently cut mid-component by Char16ToWide.
-    if (wireLen >= widePathSize)
+    if (wireLen >= widePathSize || wireLen >= MaxWirePathUnits)
     {
         widePath[0] = L'\0';
         return false;
     }
 
+    CHAR16 units[MaxWirePathUnits];
+    for (USIZE i = 0; i < wireLen; i++)
+        units[i] = (CHAR16)(bytes[i * 2] | ((UINT16)bytes[i * 2 + 1] << 8));
+
     USIZE len = StringUtils::Char16ToWide(
-        Span<const CHAR16>(wirePath, wireLen),
+        Span<const CHAR16>(units, wireLen),
         Span<WCHAR>(widePath, widePathSize));
 
     for (USIZE i = 0; i < len; ++i)
