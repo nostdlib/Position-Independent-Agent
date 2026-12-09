@@ -16,6 +16,7 @@
 
 #include "PICTransformPass.h"
 
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DataLayout.h"
 #include "llvm/IR/Function.h"
@@ -308,6 +309,40 @@ namespace
     }
   }
 
+  /// A `tail` call runs once the caller's frame is released, so it must not
+  /// read a constant that this pass moved into that frame: every call taking
+  /// \p V, directly or through the phi/select/cast that hands it on, becomes
+  /// a plain call.
+  static void demoteTailCallsReading(Value *V)
+  {
+    SmallPtrSet<Value *, 16> Seen;
+    SmallVector<Value *, 8> Pending{V};
+    while (!Pending.empty())
+    {
+      Value *Cur = Pending.pop_back_val();
+      for (User *U : Cur->users())
+      {
+        auto *CI = dyn_cast<CallInst>(U);
+        if (CI)
+        {
+          for (const Use &A : CI->args())
+          {
+            if (A.get() == Cur)
+            {
+              if (CI->getTailCallKind() == CallInst::TCK_Tail)
+                CI->setTailCallKind(CallInst::TCK_NoTail);
+              break;
+            }
+          }
+          continue;
+        }
+        if (isa<PHINode, SelectInst, CastInst, GEPOperator>(U) &&
+            Seen.insert(U).second)
+          Pending.push_back(U);
+      }
+    }
+  }
+
   /// Recursively rebuild a Constant as instructions, replacing every occurrence
   /// of \p OldGV with \p NewVal. Constants that do not (transitively) reference
   /// \p OldGV are returned as-is.
@@ -436,6 +471,7 @@ namespace
       {
         // Direct instruction use — just swap in the alloca.
         UI.U->set(Alloca);
+        demoteTailCallsReading(Alloca);
       }
       else
       {
@@ -453,6 +489,7 @@ namespace
 
         Value *Replacement = materializeConstant(B, UI.OuterC, GV, Alloca);
         UI.U->set(Replacement);
+        demoteTailCallsReading(Replacement);
       }
     }
 
@@ -515,6 +552,7 @@ namespace
       if (!UI.OuterC)
       {
         UI.U->set(Alloca);
+        demoteTailCallsReading(Alloca);
       }
       else
       {
@@ -530,6 +568,7 @@ namespace
 
         Value *Replacement = materializeConstant(B, UI.OuterC, GV, Alloca);
         UI.U->set(Replacement);
+        demoteTailCallsReading(Replacement);
       }
     }
 

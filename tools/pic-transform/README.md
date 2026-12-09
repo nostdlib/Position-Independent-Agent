@@ -87,7 +87,7 @@ Or download a prebuilt binary from [Releases](https://github.com/nostdlib/pic-tr
 
 Operates on LLVM IR with three transformation passes:
 
-1. **Global constant elimination** — Finds `@.str = private constant [N x i8] c"..."` globals, extracts raw bytes, replaces all uses with stack allocations initialized via word-packed immediate stores behind inline asm register barriers.
+1. **Global constant elimination** — Finds `@.str = private constant [N x i8] c"..."` globals, extracts raw bytes, replaces all uses with stack allocations initialized via word-packed immediate stores behind inline asm register barriers. A call that takes such a constant is unmarked `tail`: the callee would read the literal from a frame already released.
 
 2. **Floating-point constant elimination** — Replaces `ConstantFP` operands (emitted as `.rodata` constant pool loads) with integer immediates bitcast to float, preventing constant pool generation.
 
