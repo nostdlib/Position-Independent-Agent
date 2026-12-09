@@ -311,7 +311,8 @@ namespace
 
   /// A `tail` call runs once the caller's frame is released, so it must not
   /// read a constant that this pass moved into that frame: every call taking
-  /// \p V, directly or through the phi/select/cast that hands it on, becomes
+  /// \p V, directly or through the value that hands it on (phi, select, cast,
+  /// GEP, an aggregate or vector built from it or an element taken out), becomes
   /// a plain call.
   static void demoteTailCallsReading(Value *V)
   {
@@ -336,11 +337,22 @@ namespace
           }
           continue;
         }
-        if (isa<PHINode, SelectInst, CastInst, GEPOperator>(U) &&
+        if (isa<PHINode, SelectInst, CastInst, GEPOperator, InsertValueInst,
+                ExtractValueInst, InsertElementInst, ExtractElementInst>(U) &&
             Seen.insert(U).second)
           Pending.push_back(U);
       }
     }
+  }
+
+  /// A `musttail` call cannot give up its marker, so it may not take a constant
+  /// this pass would move into the caller's frame: such a use keeps the global,
+  /// and the remaining-globals report names it.
+  static bool useFeedsMustTailCall(const Use &U)
+  {
+    auto *CI = dyn_cast<CallInst>(U.getUser());
+    return CI && CI->isArgOperand(&U) &&
+           CI->getTailCallKind() == CallInst::TCK_MustTail;
   }
 
   /// Recursively rebuild a Constant as instructions, replacing every occurrence
@@ -467,6 +479,8 @@ namespace
 
     for (auto &UI : Uses)
     {
+      if (useFeedsMustTailCall(*UI.U))
+        continue;
       if (!UI.OuterC)
       {
         // Direct instruction use — just swap in the alloca.
@@ -549,6 +563,8 @@ namespace
 
     for (auto &UI : Uses)
     {
+      if (useFeedsMustTailCall(*UI.U))
+        continue;
       if (!UI.OuterC)
       {
         UI.U->set(Alloca);
