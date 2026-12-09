@@ -100,6 +100,16 @@ private:
 	{
 		WCHAR path[64];
 		RootPath(Span<WCHAR>(path));
+		// The fixture owns its root: one left by an earlier run is not reused —
+		// this run's teardown would delete files it did not create.
+		{
+			auto existing = DirectoryIterator::Create(path);
+			if (existing)
+			{
+				LOG_ERROR("fixture: the root directory already exists");
+				return false;
+			}
+		}
 		if (!Directory::Create(path))
 		{
 			LOG_ERROR("fixture: cannot create the root directory");
