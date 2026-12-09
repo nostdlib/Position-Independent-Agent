@@ -96,6 +96,8 @@ private:
 		return BuildPath(FixtureFiles, false, out);
 	}
 
+	// Everything this function creates is removed again when a step fails:
+	// a root left behind makes every later test refuse it as pre-existing.
 	static BOOL MakeFixture()
 	{
 		WCHAR path[64];
@@ -119,6 +121,7 @@ private:
 		if (!Directory::Create(path))
 		{
 			LOG_ERROR("fixture: cannot create the subdirectory");
+			RemoveFixture();
 			return false;
 		}
 		for (UINT32 i = 0; i < FixtureFiles; i++)
@@ -128,6 +131,7 @@ private:
 			if (!created)
 			{
 				LOG_ERROR("fixture: cannot create file %u: %e", i, created.Error());
+				RemoveFixture();
 				return false;
 			}
 			created.Value().Close();
