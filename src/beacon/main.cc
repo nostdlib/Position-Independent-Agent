@@ -4,7 +4,6 @@
 #include "shell.h"
 #include "core/memory/memory.h"
 #include "core/string/string.h"
-#include "platform/system/date_time.h"
 #include "platform/system/environment.h"
 #include "platform/system/random.h"
 #include "platform/system/system_info.h"

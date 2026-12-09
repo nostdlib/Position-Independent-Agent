@@ -205,20 +205,23 @@ constexpr ListingTimeEncoding ListingTimeKind = ListingTimeEncoding::ListingTime
 // session.
 VOID Handle_GetDirectoryContentCommand(PCHAR command, USIZE commandLength, PPCHAR response, PUSIZE responseLength, Context *context)
 {
+    // The request's block is validated first, unit by unit from single bytes:
+    // a request without a terminator, without a block, or with too few bytes
+    // for the one it names is malformed — never a path error — and nothing is
+    // decoded from a request that carries no whole path.
+    ListingRequest request;
+    if (!PagedListing::ParseRequest((const UINT8 *)command, commandLength, request))
+    {
+        LOG_ERROR("GetDirectoryContent: malformed request (block %u)", (UINT32)request.Block);
+        WriteErrorDetailResponse(response, responseLength, Error(Error::Command_Invalid));
+        return;
+    }
+
     WCHAR directoryPath[2048];
     // Decoding path from command — a path that does not fit is rejected, never truncated
     if (!DecodeWirePath(command, commandLength, directoryPath, 2048))
     {
         WriteErrorDetailResponse(response, responseLength, Error(Error::Fs_PathTooLong));
-        return;
-    }
-
-    // A request without a block, or with too few bytes for the one it names, is malformed.
-    ListingRequest request;
-    if (!PagedListing::ParseRequest((const UINT8 *)command, commandLength, request))
-    {
-        LOG_ERROR("GetDirectoryContent: malformed request for %ws", directoryPath);
-        WriteErrorDetailResponse(response, responseLength, Error(Error::Command_Invalid));
         return;
     }
 
