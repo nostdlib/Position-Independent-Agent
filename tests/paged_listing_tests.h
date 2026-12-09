@@ -220,7 +220,7 @@ private:
 	{
 		WCHAR path[64];
 		RootPath(Span<WCHAR>(path));
-		Result<ListingCursors::OpenListing, Error> opened = cursors.Open(path, maxEntries, 1000);
+		Result<ListingCursors::OpenListing, Error> opened = cursors.Open(path, maxEntries);
 		if (!opened)
 		{
 			LOG_ERROR("handler read: open failed: %e", opened.Error());
@@ -281,7 +281,7 @@ private:
 				LOG_ERROR("handler read: page %u is empty but says more follow", read.Pages - 1);
 				return false;
 			}
-			Result<ListingCursors::OpenListing, Error> next = cursors.Find(listing.Cursor, 1000 + read.Pages);
+			Result<ListingCursors::OpenListing, Error> next = cursors.Find(listing.Cursor);
 			if (!next)
 			{
 				LOG_ERROR("handler read: the NEXT cannot find its listing: %e", next.Error());
@@ -420,8 +420,7 @@ private:
 		UINT64 cursor[5];
 		for (USIZE i = 0; i < ListingCursors::Capacity; i++)
 		{
-			UINT64 nowNs = 1000ull * (i + 1);
-			Result<ListingCursors::OpenListing, Error> opened = cursors.Open(path, 16384, nowNs);
+			Result<ListingCursors::OpenListing, Error> opened = cursors.Open(path, 16384);
 			if (!opened)
 			{
 				// Nothing below may run: the cursors of the slots not filled yet are unset.
@@ -450,13 +449,13 @@ private:
 		}
 		// Asking for a page keeps a listing alive: the first one is read again, so the
 		// SECOND is now the one read longest ago — it is what the fifth OPEN evicts.
-		if (!cursors.Find(cursor[0], 5000))
+		if (!cursors.Find(cursor[0]))
 		{
 			LOG_ERROR("cursor table: find of an open listing failed");
 			allPassed = false;
 		}
 		UINT64 fifthCursor = 0;
-		Result<ListingCursors::OpenListing, Error> fifth = cursors.Open(path, 8, 6000);
+		Result<ListingCursors::OpenListing, Error> fifth = cursors.Open(path, 8);
 		if (!fifth)
 		{
 			LOG_ERROR("cursor table: the fifth open failed: %e", fifth.Error());
@@ -471,18 +470,18 @@ private:
 				allPassed = false;
 			}
 		}
-		if (cursors.Find(cursor[1], 6000))
+		if (cursors.Find(cursor[1]))
 		{
 			LOG_ERROR("cursor table: the listing read longest ago was not evicted");
 			allPassed = false;
 		}
-		if (!cursors.Find(cursor[0], 6000) || !cursors.Find(cursor[3], 6000))
+		if (!cursors.Find(cursor[0]) || !cursors.Find(cursor[3]))
 		{
 			LOG_ERROR("cursor table: a listing that was read recently was evicted");
 			allPassed = false;
 		}
 		// A cursor nothing issued is refused as a malformed command.
-		Result<ListingCursors::OpenListing, Error> stranger = cursors.Find(0x123456789ABCDEF0ull, 6000);
+		Result<ListingCursors::OpenListing, Error> stranger = cursors.Find(0x123456789ABCDEF0ull);
 		if (stranger || stranger.Error().Code != Error::Command_Invalid)
 		{
 			LOG_ERROR("cursor table: an unknown cursor must be Command_Invalid");
@@ -491,25 +490,21 @@ private:
 		// CLOSE frees its listing; an unknown cursor is ignored.
 		cursors.Close(fifthCursor);
 		cursors.Close(0x123456789ABCDEF0ull);
+		// There is no idle timer: a listing nobody asks about stays open — the
+		// panel closes it — until the session ends.
 		if (cursors.OpenCount() != 3)
 		{
-			LOG_ERROR("cursor table: expected 3 open after a CLOSE, found %zu", cursors.OpenCount());
+			LOG_ERROR("cursor table: expected 3 open before the session end, found %zu", cursors.OpenCount());
 			allPassed = false;
 		}
-		// Listings nobody asked about for the idle timeout are closed by the next request.
-		UINT64 laterNs = 6000 + ListingCursors::IdleTimeoutNs;
-		if (cursors.Find(cursor[0], laterNs))
-		{
-			LOG_ERROR("cursor table: an idle listing outlived its timeout");
-			allPassed = false;
-		}
+		cursors.CloseAll();
 		if (cursors.OpenCount() != 0)
 		{
-			LOG_ERROR("cursor table: every listing was idle; %zu are still open", cursors.OpenCount());
+			LOG_ERROR("cursor table: CloseAll left %zu open", cursors.OpenCount());
 			allPassed = false;
 		}
-		// CloseAll leaves nothing open (the session end).
-		Result<ListingCursors::OpenListing, Error> again = cursors.Open(path, 4, laterNs + 1);
+		// The table is reusable after the session end drained it.
+		Result<ListingCursors::OpenListing, Error> again = cursors.Open(path, 4);
 		if (!again)
 		{
 			LOG_ERROR("cursor table: open after the table drained failed: %e", again.Error());

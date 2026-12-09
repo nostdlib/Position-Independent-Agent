@@ -6,11 +6,11 @@
  * the panel asks for the next page by the CURSOR the page before it carried.
  * A cursor is this table's random 64-bit id of one open DirectoryIterator. The
  * table is small on purpose — a directory handle left open would keep a
- * removable volume from ejecting — and every listing leaves it eventually:
- * the listing ends, the panel sends CLOSE, a page fails, the next command
- * finds it idle for two minutes (the panel may have crashed mid-read), it is
- * the one read longest ago when a fifth listing opens, or the WebSocket
- * session ends.
+ * removable volume from ejecting — and the PANEL owns every listing's end: it
+ * sends CLOSE for a listing it stops reading, the listing ends with its last
+ * page, a page fails, it is the one read longest ago when a fifth listing
+ * opens, or the WebSocket session ends. There is no idle timer: a listing
+ * nobody closes stays open, by contract it is the panel that closes it.
  *
  * Lives in the platform layer (not src/beacon) because the test binary swaps
  * the app layer out under BUILD_TESTS — here the table compiles into both and
@@ -31,11 +31,6 @@ public:
 	/// Listings open at once; a further OPEN evicts the one read longest ago.
 	static constexpr USIZE Capacity = 4;
 
-	/// A listing nobody asked about for this long is closed by the next command
-	/// (the main loop calls ExpireIdle before every dispatch) — a session that
-	/// stays connected without sending anything holds it until the session ends.
-	static constexpr UINT64 IdleTimeoutNs = 120ull * 1000000000ull;
-
 	/// An open listing, as its next page needs it.
 	struct OpenListing
 	{
@@ -55,14 +50,11 @@ public:
 	 * @brief Start reading a directory
 	 * @param path Null-terminated native directory path
 	 * @param maxEntries Entries its pages hold at most (already clamped)
-	 * @param nowNs DateTime::GetMonotonicNanoseconds() — the caller reads the clock once per command
 	 * @return The new listing (iterator, cursor, page size), or the directory's open error
-	 * @note Listings idle past IdleTimeoutNs are closed first; when every slot is
-	 *       busy the listing read longest ago is evicted.
+	 * @note When every slot is busy the listing read longest ago is evicted.
 	 */
-	[[nodiscard]] Result<OpenListing, Error> Open(PCWCHAR path, UINT32 maxEntries, UINT64 nowNs)
+	[[nodiscard]] Result<OpenListing, Error> Open(PCWCHAR path, UINT32 maxEntries)
 	{
-		ExpireIdle(nowNs);
 		Result<DirectoryIterator, Error> created = DirectoryIterator::Create(path);
 		if (!created)
 			return Result<OpenListing, Error>::Err(created.Error());
@@ -72,7 +64,7 @@ public:
 		new ((PVOID)slot.Storage) DirectoryIterator(static_cast<DirectoryIterator &&>(created.Value()));
 		slot.Id = MintId();
 		slot.MaxEntries = maxEntries;
-		slot.LastUsedNs = nowNs;
+		slot.LastUsed = ++useSerial;
 		slot.InUse = true;
 		return Result<OpenListing, Error>::Ok(View(slot));
 	}
@@ -80,19 +72,16 @@ public:
 	/**
 	 * @brief An open listing, for its next page
 	 * @param cursor The id the listing's last page carried
-	 * @param nowNs DateTime::GetMonotonicNanoseconds()
 	 * @return The listing and its iterator; Err with Command_Invalid when no open
-	 *         listing has this id (closed, evicted, expired — or never issued by
-	 *         this process)
-	 * @note Asking for a page counts as using the listing: its idle clock restarts.
+	 *         listing has this id (closed, evicted — or never issued by this process)
+	 * @note Asking for a page counts as using the listing.
 	 */
-	[[nodiscard]] Result<OpenListing, Error> Find(UINT64 cursor, UINT64 nowNs)
+	[[nodiscard]] Result<OpenListing, Error> Find(UINT64 cursor)
 	{
-		ExpireIdle(nowNs);
 		Slot *slot = At(cursor);
 		if (slot == nullptr)
 			return Result<OpenListing, Error>::Err(Error(Error::Command_Invalid));
-		slot->LastUsedNs = nowNs;
+		slot->LastUsed = ++useSerial;
 		return Result<OpenListing, Error>::Ok(View(*slot));
 	}
 
@@ -109,17 +98,6 @@ public:
 	{
 		for (USIZE i = 0; i < Capacity; i++)
 			Release(slots[i]);
-	}
-
-	/// Close every listing idle for IdleTimeoutNs. The main loop calls this before
-	/// each command; Open and Find call it themselves.
-	VOID ExpireIdle(UINT64 nowNs)
-	{
-		for (USIZE i = 0; i < Capacity; i++)
-		{
-			if (slots[i].InUse && nowNs - slots[i].LastUsedNs >= IdleTimeoutNs)
-				Release(slots[i]);
-		}
 	}
 
 	/// Listings open right now.
@@ -139,7 +117,7 @@ private:
 		alignas(DirectoryIterator) UINT8 Storage[sizeof(DirectoryIterator)];
 		UINT64 Id = 0;
 		UINT32 MaxEntries = 0;
-		UINT64 LastUsedNs = 0;
+		UINT64 LastUsed = 0; ///< order of last use — decides which listing an eviction takes
 		BOOL InUse = false;
 
 		DirectoryIterator &Iter() { return *reinterpret_cast<DirectoryIterator *>(Storage); }
@@ -147,6 +125,7 @@ private:
 
 	Slot slots[Capacity];
 	Random random;
+	UINT64 useSerial = 0;
 
 	static OpenListing View(Slot &slot)
 	{
@@ -184,7 +163,7 @@ private:
 		{
 			if (!slots[i].InUse)
 				return slots[i];
-			if (slots[i].LastUsedNs < oldest->LastUsedNs)
+			if (slots[i].LastUsed < oldest->LastUsed)
 				oldest = &slots[i];
 		}
 		return *oldest;

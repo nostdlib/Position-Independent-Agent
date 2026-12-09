@@ -274,9 +274,6 @@ INT32 start()
             PCHAR response = nullptr;
             USIZE responseLength = sizeof(UINT32);
 
-            // A listing the panel stopped reading is released by the first command
-            // that finds it idle — any command, not only its own NEXT.
-            context.listingCursors.ExpireIdle(DateTime::GetMonotonicNanoseconds());
             if (commandType < CommandType::CommandTypeCount && commandHandlers[commandType])
             {
                 LOG_DEBUG("Dispatching command %s to handler", CommandTypeName(commandType));

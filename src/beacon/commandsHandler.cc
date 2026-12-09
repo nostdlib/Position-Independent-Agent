@@ -200,9 +200,9 @@ constexpr ListingTimeEncoding ListingTimeKind = ListingTimeEncoding::ListingTime
 // one. A directory that ENDS inside the OPEN's own page answers as the
 // ordinary whole-directory frame; every other page carries the cursor the
 // next request names and whether more entries follow (see paged_listing.h).
-// The listing is closed here when it ends or fails; one the panel abandons is
-// closed by the first command that finds it idle (ListingCursors::ExpireIdle)
-// or by the end of the session.
+// The listing is closed here when it ends or fails, and by the panel's CLOSE
+// when it stops reading one — there is no idle timer — or by the end of the
+// session.
 VOID Handle_GetDirectoryContentCommand(PCHAR command, USIZE commandLength, PPCHAR response, PUSIZE responseLength, Context *context)
 {
     WCHAR directoryPath[2048];
@@ -222,8 +222,6 @@ VOID Handle_GetDirectoryContentCommand(PCHAR command, USIZE commandLength, PPCHA
         return;
     }
 
-    const UINT64 nowNs = DateTime::GetMonotonicNanoseconds();
-
     // The panel left a listing before its end: release it and acknowledge.
     if (request.Block == ListingBlock::Close)
     {
@@ -234,8 +232,8 @@ VOID Handle_GetDirectoryContentCommand(PCHAR command, USIZE commandLength, PPCHA
     }
 
     Result<ListingCursors::OpenListing, Error> listing = request.Block == ListingBlock::Open
-        ? context->listingCursors.Open(directoryPath, PagedListing::ClampMaxEntries(request.MaxEntries), nowNs)
-        : context->listingCursors.Find(request.Cursor, nowNs);
+        ? context->listingCursors.Open(directoryPath, PagedListing::ClampMaxEntries(request.MaxEntries))
+        : context->listingCursors.Find(request.Cursor);
     if (!listing)
     {
         LOG_ERROR("GetDirectoryContent: cannot list %ws: %e", directoryPath, listing.Error());
