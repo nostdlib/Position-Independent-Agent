@@ -4,6 +4,7 @@
 #include "shell.h"
 #include "core/memory/memory.h"
 #include "core/string/string.h"
+#include "platform/system/date_time.h"
 #include "platform/system/environment.h"
 #include "platform/system/random.h"
 #include "platform/system/system_info.h"
@@ -273,6 +274,9 @@ INT32 start()
             PCHAR response = nullptr;
             USIZE responseLength = sizeof(UINT32);
 
+            // A listing the panel stopped reading is released by the first command
+            // that finds it idle — any command, not only its own NEXT.
+            context.listingCursors.ExpireIdle(DateTime::GetMonotonicNanoseconds());
             if (commandType < CommandType::CommandTypeCount && commandHandlers[commandType])
             {
                 LOG_DEBUG("Dispatching command %s to handler", CommandTypeName(commandType));

@@ -7,9 +7,10 @@
  * A cursor is this table's random 64-bit id of one open DirectoryIterator. The
  * table is small on purpose — a directory handle left open would keep a
  * removable volume from ejecting — and every listing leaves it eventually:
- * the listing ends, the panel sends CLOSE, a page fails, the listing is idle
- * for two minutes (the panel may have crashed mid-read), it is the one read
- * longest ago when a fifth listing opens, or the WebSocket session ends.
+ * the listing ends, the panel sends CLOSE, a page fails, the next command
+ * finds it idle for two minutes (the panel may have crashed mid-read), it is
+ * the one read longest ago when a fifth listing opens, or the WebSocket
+ * session ends.
  *
  * Lives in the platform layer (not src/beacon) because the test binary swaps
  * the app layer out under BUILD_TESTS — here the table compiles into both and
@@ -30,7 +31,9 @@ public:
 	/// Listings open at once; a further OPEN evicts the one read longest ago.
 	static constexpr USIZE Capacity = 4;
 
-	/// A listing nobody asked about for this long is closed on the next OPEN or NEXT.
+	/// A listing nobody asked about for this long is closed by the next command
+	/// (the main loop calls ExpireIdle before every dispatch) — a session that
+	/// stays connected without sending anything holds it until the session ends.
 	static constexpr UINT64 IdleTimeoutNs = 120ull * 1000000000ull;
 
 	/// An open listing, as its next page needs it.
@@ -108,6 +111,17 @@ public:
 			Release(slots[i]);
 	}
 
+	/// Close every listing idle for IdleTimeoutNs. The main loop calls this before
+	/// each command; Open and Find call it themselves.
+	VOID ExpireIdle(UINT64 nowNs)
+	{
+		for (USIZE i = 0; i < Capacity; i++)
+		{
+			if (slots[i].InUse && nowNs - slots[i].LastUsedNs >= IdleTimeoutNs)
+				Release(slots[i]);
+		}
+	}
+
 	/// Listings open right now.
 	USIZE OpenCount() const
 	{
@@ -161,15 +175,6 @@ private:
 		slot.Iter().~DirectoryIterator(); // closes the directory handle
 		slot.InUse = false;
 		slot.Id = 0;
-	}
-
-	VOID ExpireIdle(UINT64 nowNs)
-	{
-		for (USIZE i = 0; i < Capacity; i++)
-		{
-			if (slots[i].InUse && nowNs - slots[i].LastUsedNs >= IdleTimeoutNs)
-				Release(slots[i]);
-		}
 	}
 
 	Slot &FreeOrOldest()

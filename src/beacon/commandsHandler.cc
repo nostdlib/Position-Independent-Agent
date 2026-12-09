@@ -200,8 +200,9 @@ constexpr ListingTimeEncoding ListingTimeKind = ListingTimeEncoding::ListingTime
 // one. A directory that ENDS inside the OPEN's own page answers as the
 // ordinary whole-directory frame; every other page carries the cursor the
 // next request names and whether more entries follow (see paged_listing.h).
-// The listing is closed here when it ends or fails — it never outlives the
-// operator's interest except through the panel's own NEXT requests.
+// The listing is closed here when it ends or fails; one the panel abandons is
+// closed by the first command that finds it idle (ListingCursors::ExpireIdle)
+// or by the end of the session.
 VOID Handle_GetDirectoryContentCommand(PCHAR command, USIZE commandLength, PPCHAR response, PUSIZE responseLength, Context *context)
 {
     WCHAR directoryPath[2048];

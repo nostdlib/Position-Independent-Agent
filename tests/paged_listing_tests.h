@@ -301,7 +301,7 @@ private:
 		// OPEN: [1][maxEntries:u32 LE] — 16384 is what the C2 asks for (0x00 0x40 0x00 0x00).
 		{
 			const UINT8 block[5] = {1, 0x00, 0x40, 0x00, 0x00};
-			USIZE length = BuildRequest(L"C:\\wide\\", block, sizeof(block), Span<UINT8>(bytes));
+			USIZE length = BuildRequest("C:\\wide\\", block, sizeof(block), Span<UINT8>(bytes));
 			if (!PagedListing::ParseRequest(bytes, length, request) || request.Block != ListingBlock::Open ||
 				request.MaxEntries != 16384 || request.Cursor != 0)
 			{
@@ -313,7 +313,7 @@ private:
 		// NEXT: [2][cursor:u64 LE] — the root's empty path carries it too.
 		{
 			const UINT8 block[9] = {2, 0x78, 0x56, 0x34, 0x12, 0xEF, 0xCD, 0xAB, 0x90};
-			USIZE length = BuildRequest(L"", block, sizeof(block), Span<UINT8>(bytes));
+			USIZE length = BuildRequest("", block, sizeof(block), Span<UINT8>(bytes));
 			if (!PagedListing::ParseRequest(bytes, length, request) || request.Block != ListingBlock::Next ||
 				request.Cursor != 0x90ABCDEF12345678ull || request.MaxEntries != 0)
 			{
@@ -325,7 +325,7 @@ private:
 		// CLOSE: [3][cursor:u64 LE]
 		{
 			const UINT8 block[9] = {3, 1, 0, 0, 0, 0, 0, 0, 0xFF};
-			USIZE length = BuildRequest(L"C:\\wide\\", block, sizeof(block), Span<UINT8>(bytes));
+			USIZE length = BuildRequest("C:\\wide\\", block, sizeof(block), Span<UINT8>(bytes));
 			if (!PagedListing::ParseRequest(bytes, length, request) || request.Block != ListingBlock::Close ||
 				request.Cursor != 0xFF00000000000001ull)
 			{
@@ -336,7 +336,7 @@ private:
 		}
 		// Malformed: no block at all (a request from before the block existed).
 		{
-			USIZE length = BuildRequest(L"C:\\wide\\", nullptr, 0, Span<UINT8>(bytes));
+			USIZE length = BuildRequest("C:\\wide\\", nullptr, 0, Span<UINT8>(bytes));
 			if (PagedListing::ParseRequest(bytes, length, request))
 			{
 				LOG_ERROR("a request without a block must be malformed");
@@ -352,13 +352,13 @@ private:
 		// Malformed: a block too short for what it names.
 		{
 			const UINT8 openOnly[1] = {1};
-			if (PagedListing::ParseRequest(bytes, BuildRequest(L"", openOnly, sizeof(openOnly), Span<UINT8>(bytes)), request))
+			if (PagedListing::ParseRequest(bytes, BuildRequest("", openOnly, sizeof(openOnly), Span<UINT8>(bytes)), request))
 			{
 				LOG_ERROR("an OPEN without its count must be malformed");
 				allPassed = false;
 			}
 			const UINT8 shortNext[5] = {2, 1, 2, 3, 4};
-			if (PagedListing::ParseRequest(bytes, BuildRequest(L"", shortNext, sizeof(shortNext), Span<UINT8>(bytes)), request))
+			if (PagedListing::ParseRequest(bytes, BuildRequest("", shortNext, sizeof(shortNext), Span<UINT8>(bytes)), request))
 			{
 				LOG_ERROR("a NEXT without its whole cursor must be malformed");
 				allPassed = false;
@@ -367,7 +367,7 @@ private:
 		// Malformed: a block tag nothing knows.
 		{
 			const UINT8 unknown[9] = {7, 0, 0, 0, 0, 0, 0, 0, 0};
-			if (PagedListing::ParseRequest(bytes, BuildRequest(L"", unknown, sizeof(unknown), Span<UINT8>(bytes)), request))
+			if (PagedListing::ParseRequest(bytes, BuildRequest("", unknown, sizeof(unknown), Span<UINT8>(bytes)), request))
 			{
 				LOG_ERROR("an unknown block must be malformed");
 				allPassed = false;
@@ -424,9 +424,9 @@ private:
 			Result<ListingCursors::OpenListing, Error> opened = cursors.Open(path, 16384, nowNs);
 			if (!opened)
 			{
+				// Nothing below may run: the cursors of the slots not filled yet are unset.
 				LOG_ERROR("cursor table: open %zu failed: %e", i, opened.Error());
-				allPassed = false;
-				break;
+				return RemoveFixture() && false;
 			}
 			cursor[i] = opened.Value().Cursor;
 			if (cursor[i] == 0 || opened.Value().MaxEntries != 16384 || opened.Value().Iterator == nullptr)
@@ -618,18 +618,18 @@ private:
 		return RemoveFixture() && ok;
 	}
 
-	/// A wire request: the UTF-16LE path, its terminator, then the block's raw bytes.
-	static USIZE BuildRequest(PCWCHAR path, const UINT8 *block, USIZE blockLength, Span<UINT8> out)
+	/// A wire request: an ASCII path as UTF-16LE (one unit = two little-endian bytes —
+	/// never the host's WCHAR, which may be 4 bytes wide), its terminator, then the block.
+	static USIZE BuildRequest(const CHAR *path, const UINT8 *block, USIZE blockLength, Span<UINT8> out)
 	{
 		USIZE length = 0;
-		// Byte-assembled: a literal's units may sit at any alignment on strict-alignment hosts.
-		const UINT8 *raw = (const UINT8 *)path;
-		while (length + 2 <= out.Size() && (raw[length] | raw[length + 1]) != 0)
+		for (USIZE i = 0; path[i] != '\0' && length + 2 <= out.Size(); i++)
 		{
-			out[length] = raw[length];
-			out[length + 1] = raw[length + 1];
-			length += 2;
+			out[length++] = (UINT8)path[i];
+			out[length++] = 0;
 		}
+		if (length + 2 > out.Size())
+			return 0;
 		out[length++] = 0; // the terminator
 		out[length++] = 0;
 		for (USIZE i = 0; i < blockLength && length < out.Size(); i++)
