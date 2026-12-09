@@ -93,12 +93,17 @@ public:
 	 * @return true when the request names a block it fully carries; false when
 	 *         it carries none, too few bytes for the one it names, or an
 	 *         unknown tag — the command is malformed
+	 * @note @p out is cleared first (Block 0 = no block), so a caller may log
+	 *       the tag a malformed request carried without reading an unset value.
 	 * @note The path is scanned unit by unit from single bytes: the payload
 	 *       starts at an odd address (after [opcode][corrId]), which a wide
 	 *       load would fault on strict-alignment targets.
 	 */
 	[[nodiscard]] static BOOL ParseRequest(const UINT8 *bytes, USIZE byteLength, ListingRequest &out)
 	{
+		out.Block = (ListingBlock)0;
+		out.MaxEntries = 0;
+		out.Cursor = 0;
 		USIZE units = 0;
 		while ((units + 1) * sizeof(CHAR16) <= byteLength && (bytes[units * 2] | bytes[units * 2 + 1]) != 0)
 			units++;
@@ -107,8 +112,6 @@ public:
 			return false;
 		const UINT8 *block = bytes + pathBytes;
 		const USIZE blockLength = byteLength - pathBytes;
-		out.MaxEntries = 0;
-		out.Cursor = 0;
 		switch (block[0])
 		{
 		case (UINT8)ListingBlock::Open:

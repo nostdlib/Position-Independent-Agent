@@ -337,7 +337,9 @@ private:
 		// Malformed: no block at all (a request from before the block existed).
 		{
 			USIZE length = BuildRequest("C:\\wide\\", nullptr, 0, Span<UINT8>(bytes));
-			if (PagedListing::ParseRequest(bytes, length, request))
+			// The tag of a malformed request reads as 0 (none), never as the
+			// block parsed before it.
+			if (PagedListing::ParseRequest(bytes, length, request) || (UINT32)request.Block != 0)
 			{
 				LOG_ERROR("a request without a block must be malformed");
 				allPassed = false;
