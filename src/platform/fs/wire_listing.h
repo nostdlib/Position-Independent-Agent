@@ -16,7 +16,9 @@
  *
  * Lives in the platform layer (not src/beacon) because the test binary
  * swaps the app layer out under BUILD_TESTS — here the encoder compiles
- * into both and its golden vectors run on every host.
+ * into both and its golden vectors run on every host. The paged writer
+ * (paged_listing.h) builds a directory too big for one frame page by page
+ * from the same AppendEntry, so a page's entry bytes are this frame's.
  *
  * @see C2 Features/Operations/FileSystem/DirEntry.cs (ParseEntries) — the
  * parsing half; the two must stay byte-compatible.
@@ -30,9 +32,9 @@
 #include "core/string/string.h"
 #include "platform/fs/directory_entry.h"
 
-/// The in-band wire format word, written at offset 8 of the listing body (offset 12 of the raw reply — the [status][corrId] envelope prefix precedes it).
-/// NOT X-Api-Version (which stays 1) — the C2 strips the envelope, dispatches on
-/// this word, and accepts only 3.
+/// The in-band wire format word of a WHOLE directory, written at offset 8 of the listing body (offset 12 of the raw reply — the [status][corrId] envelope prefix precedes it).
+/// NOT X-Api-Version (which stays 1) — the C2 strips the envelope and dispatches on
+/// this word: 3 is the whole directory, 4 is one page of a larger one (paged_listing.h).
 constexpr UINT32 LISTING_FORMAT_WORD = 3;
 
 /// What DirectoryEntry::CreationTime/LastModifiedTime hold on the building
@@ -200,6 +202,7 @@ private:
 		return count;
 	}
 
+public:
 	/// Wire stores are EXPLICIT little-endian byte writes — never a native-word
 	/// copy (big-endian hosts must not leak their byte order onto the wire, and
 	/// byte writes are alignment-safe on strict-alignment targets by construction).
@@ -215,28 +218,18 @@ private:
 		target[2] = (CHAR)((value >> 16) & 0xFF);
 		target[3] = (CHAR)((value >> 24) & 0xFF);
 	}
-
-	/// On-wire size of one entry given its encoded name length — the single sizing
-	/// expression both passes share, so they cannot drift apart.
-	static USIZE EntryWireSize(const DirectoryEntry &entry, USIZE nameBytes)
+	static VOID StoreU64(CHAR *target, UINT64 value)
 	{
-		return 1 + VarintLength(entry.Size) + 4 + 4 + (entry.IsDrive ? 4 : 0) + 2 + nameBytes;
+		for (USIZE i = 0; i < 8; i++)
+			target[i] = (CHAR)((value >> (8 * i)) & 0xFF);
 	}
 
-	static Result<VOID, Error> AccumulateEntrySize(const DirectoryEntry &entry, USIZE &total)
-	{
-		WCHAR staging[MaxNameUnits];
-		USIZE entrySize = EntryWireSize(entry,
-			UTF16::WTF8Length(Span<const WCHAR>(staging, StageName(entry, staging))));
-		if (total + entrySize < total)
-			return Result<VOID, Error>::Err(Error::Buffer_InvalidState); // USIZE overflow
-		total += entrySize;
-		return Result<VOID, Error>::Ok();
-	}
-
-	/// Write one entry at base[offset..], bounds-checked against the pass-1
-	/// total — a drift between the passes faults here instead of overflowing.
-	static Result<VOID, Error> AppendEntry(CHAR *base, USIZE &offset, USIZE limit,
+	/// Write one entry at base[offset..], bounds-checked against @p limit —
+	/// nothing is written unless the WHOLE entry fits (the paged writer relies on
+	/// that: a full page buffer is grown and the same entry written again).
+	/// Advance @p offset by the entry's wire size.
+	/// @return Ok on success; Err(Buffer_InvalidState) when the entry does not fit
+	[[nodiscard]] static Result<VOID, Error> AppendEntry(CHAR *base, USIZE &offset, USIZE limit,
 										   const DirectoryEntry &entry, ListingTimeEncoding enc)
 	{
 		WCHAR staging[MaxNameUnits];
@@ -270,6 +263,25 @@ private:
 		offset += 2;
 		Memory::Copy(base + offset, name, nameBytes);
 		offset += nameBytes;
+		return Result<VOID, Error>::Ok();
+	}
+
+private:
+	/// On-wire size of one entry given its encoded name length — the single sizing
+	/// expression both passes share, so they cannot drift apart.
+	static USIZE EntryWireSize(const DirectoryEntry &entry, USIZE nameBytes)
+	{
+		return 1 + VarintLength(entry.Size) + 4 + 4 + (entry.IsDrive ? 4 : 0) + 2 + nameBytes;
+	}
+
+	static Result<VOID, Error> AccumulateEntrySize(const DirectoryEntry &entry, USIZE &total)
+	{
+		WCHAR staging[MaxNameUnits];
+		USIZE entrySize = EntryWireSize(entry,
+			UTF16::WTF8Length(Span<const WCHAR>(staging, StageName(entry, staging))));
+		if (total + entrySize < total)
+			return Result<VOID, Error>::Err(Error::Buffer_InvalidState); // USIZE overflow
+		total += entrySize;
 		return Result<VOID, Error>::Ok();
 	}
 };

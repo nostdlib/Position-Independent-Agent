@@ -16,6 +16,7 @@
 
 #include "PICTransformPass.h"
 
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DataLayout.h"
 #include "llvm/IR/Function.h"
@@ -24,6 +25,7 @@
 #include "llvm/IR/InlineAsm.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/Module.h"
+#include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/TargetParser/Triple.h"
 
@@ -308,6 +310,46 @@ namespace
     }
   }
 
+  /// A `tail` call runs once the caller's frame is released, so it must not
+  /// read a constant that this pass moved into that frame: every call taking
+  /// \p V, directly or through the value that hands it on (phi, select, cast,
+  /// GEP, an aggregate or vector built from it or an element taken out), becomes
+  /// a plain call. A `musttail` call cannot give up its marker, so for it no
+  /// valid relocation exists: one that reads \p V by any path stops the pass.
+  static void demoteTailCallsReading(Value *V)
+  {
+    SmallPtrSet<Value *, 16> Seen;
+    SmallVector<Value *, 8> Pending{V};
+    while (!Pending.empty())
+    {
+      Value *Cur = Pending.pop_back_val();
+      for (User *U : Cur->users())
+      {
+        auto *CI = dyn_cast<CallInst>(U);
+        if (CI)
+        {
+          for (const Use &A : CI->args())
+          {
+            if (A.get() != Cur)
+              continue;
+            if (CI->getTailCallKind() == CallInst::TCK_MustTail)
+              report_fatal_error(
+                  "pic-transform: a musttail call in '" + CI->getFunction()->getName() +
+                  "' reads a constant this pass moves to the stack; it cannot be relocated");
+            if (CI->getTailCallKind() == CallInst::TCK_Tail)
+              CI->setTailCallKind(CallInst::TCK_NoTail);
+            break;
+          }
+          continue;
+        }
+        if (isa<PHINode, SelectInst, CastInst, GEPOperator, InsertValueInst,
+                ExtractValueInst, InsertElementInst, ExtractElementInst>(U) &&
+            Seen.insert(U).second)
+          Pending.push_back(U);
+      }
+    }
+  }
+
   /// Recursively rebuild a Constant as instructions, replacing every occurrence
   /// of \p OldGV with \p NewVal. Constants that do not (transitively) reference
   /// \p OldGV are returned as-is.
@@ -436,6 +478,7 @@ namespace
       {
         // Direct instruction use — just swap in the alloca.
         UI.U->set(Alloca);
+        demoteTailCallsReading(Alloca);
       }
       else
       {
@@ -453,6 +496,7 @@ namespace
 
         Value *Replacement = materializeConstant(B, UI.OuterC, GV, Alloca);
         UI.U->set(Replacement);
+        demoteTailCallsReading(Replacement);
       }
     }
 
@@ -515,6 +559,7 @@ namespace
       if (!UI.OuterC)
       {
         UI.U->set(Alloca);
+        demoteTailCallsReading(Alloca);
       }
       else
       {
@@ -530,6 +575,7 @@ namespace
 
         Value *Replacement = materializeConstant(B, UI.OuterC, GV, Alloca);
         UI.U->set(Replacement);
+        demoteTailCallsReading(Replacement);
       }
     }
 

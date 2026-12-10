@@ -3,6 +3,7 @@
 #include "primitives.h"
 #include "shell.h"
 #include "screen_capture.h"
+#include "listing_cursors.h"
 
 // Enum to represent the different command types that can be handled by the agent.
 // Values are wire opcodes — shell commands first, then FileSystem, then Display,
@@ -145,6 +146,9 @@ enum StatusCode : UINT32
 struct Context
 {
     ShellManager shellManager;
+    // Directory listings the C2 is reading page by page (GetDirectoryContent) —
+    // the iterators outlive one command, so they live here, with the process.
+    ListingCursors listingCursors;
     ScreenCaptureContext *screenCaptureContext = nullptr;
     // Set by Handle_ExitCommand; read by the main loop so it can send the ACK
     // and then tear down. Lives on the stack (no data section) to stay PIC-safe.

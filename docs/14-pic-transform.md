@@ -47,6 +47,8 @@ lea rdi, [rsp]                   ; pointer to the stack string
 
 The string "Hello\0" is 6 bytes. On a 64-bit machine, that fits in one 8-byte register. The pass packs the bytes into an integer constant, passes it through a register barrier, and stores it on the stack. The string now lives in code (as an immediate value in a MOV instruction), not in `.rodata`.
 
+A call that takes the constant — directly or through a phi, select, cast, GEP, aggregate or vector that hands it on — loses its `tail` marker. A tail call runs after the caller's frame is released, so a callee that reads the literal there (for example a string compare that is not inlined at `-Oz`) would read its own pushed registers instead. A `musttail` call may not lose its marker, so a constant that reaches one by any path stops the transform with an error: there is no valid relocation for it.
+
 **2. Constant arrays -> stack alloca + packed stores**
 
 Same idea. An array like `int table[] = {1, 2, 3, 4}` becomes four immediate stores to the stack. Larger arrays get packed into word-sized chunks — on x86_64, that's 8 bytes per store.

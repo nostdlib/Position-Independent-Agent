@@ -163,6 +163,17 @@ legacy fixed 553-byte `WireDirectoryEntry` stride change (API v2,
 `VolumeSerial`) had to bump the header version, which the C2's registration
 gate makes costly — in-band is how format generations ship now.
 
+A directory too big for one frame is listed **page by page**: the request's
+block after the path says OPEN, NEXT or CLOSE (`src/platform/fs/paged_listing.h`
+also writes the pages), a page is format word 4 carrying the listing's cursor
+and a hasMore flag, and the open listings live in `Context::listingCursors`
+(`src/platform/fs/listing_cursors.h`). A listing closes when it ends, on
+CLOSE (the C2 sends it for every listing it stops reading — there is no idle
+timer), on a read error, when a fifth listing needs its slot, and at the end
+of every WebSocket session (`main.cc`) — a directory
+handle left open would keep a removable volume from ejecting. Both headers sit
+in the platform layer for the same reason as the encoder.
+
 The `AgentBuildInfo` struct in `commands.h` follows the same pattern:
 
 ```cpp
