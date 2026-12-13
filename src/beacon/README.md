@@ -10,7 +10,7 @@ Top-level application layer — connects to a relay server over WebSocket (TLS 1
 ┌─────────────────────────────────────────────────────────────┐
 │                          Beacon                             │
 │                                                             │
-│  entry_point() → DNS resolve → TLS handshake → WebSocket    │
+│  entry_point() → dial by name → TLS handshake → WebSocket   │
 │       │                                            │        │
 │       │         ┌──────────────────────────────────┘        │
 │       │         │ Message Loop                              │
@@ -44,17 +44,21 @@ Top-level application layer — connects to a relay server over WebSocket (TLS 1
 
 ## Connection Pipeline
 
-The relay URL is read at startup from the `W_URL` environment variable; there is no fallback — the agent exits if `W_URL` is unset.
+The relay URL is read at startup from the `W_URL` environment variable; there is no fallback — the agent gives up at once if `W_URL` is unset.
 
 Full protocol stack, all implemented in-process:
 
 ```
-1. DNS-over-HTTPS resolution
-   └─ Builds RFC 1035 query, sends via HTTPS POST to 1.1.1.1/dns-query
-      (or 8.8.8.8 as fallback)
+1. Address (a hostname only — an address literal is dialled directly)
+   ├─ Baked edge addresses first, in order (lib/network/websocket/dial_plan.h)
+   │    socket-connect to each (3 s), send the request with the hostname as SNI and
+   │    Host, and take anything but a 101 as a refusal: next address
+   └─ Resolver, only after every edge refused the name
+        DNS-over-HTTPS: RFC 1035 query over HTTPS POST to 1.1.1.1/dns-query
+        (1.0.0.1, then 8.8.8.8 and 8.8.4.4 as fallbacks)
 
 2. TCP connection
-   └─ Socket::Create + Socket::Open (5-second timeout)
+   └─ Socket::Create + Socket::Open (5-second wait; 3 on an edge address)
 
 3. TLS 1.3 handshake
    └─ ECDH key exchange (P-256/P-384), ChaCha20-Poly1305 cipher
@@ -173,4 +177,13 @@ void entry_point() {
 
 ## Reconnection
 
-On WebSocket disconnection, the beacon re-enters the full connection pipeline (DNS → TCP → TLS → HTTP → WebSocket). No cached state from previous connections — each reconnection is a clean start.
+On WebSocket disconnection, the beacon re-enters the full connection pipeline (address → TCP → TLS → HTTP → WebSocket). The session itself is not carried over — each reconnection starts clean; what the process does remember about the listener is only what dials learned: an edge address that carried a connection is the first address of the next dial, and a name every edge refused is resolved directly.
+
+## Giving up
+
+A dial that fails is retried: the whole ladder runs again after a pause of 20 s, then 40 s, then 60 s. One clock (2 minutes) starts with the first attempt, every connect, read and pause of the dial is cut to what it leaves, and when it runs out the agent gives up:
+
+- `W_RETURN=1` in the process environment marks the image as a guest of a host that takes its thread back (an agent that injected it): the entry returns to that host, which goes on running.
+- Otherwise the process ends, as after any failure to connect.
+
+A session that ran ends the process when it ends, and an Exit command always does.

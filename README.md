@@ -83,15 +83,30 @@ This project solves that: a full C++23 codebase that compiles to position-indepe
 git clone https://github.com/nostdlib/Position-Independent-Agent.git
 cd Position-Independent-Agent
 
-# Build beacon (default)
+# Build beacon (default): the deployed image, which logs nothing
 cmake --preset windows-x86_64-release
 cmake --build --preset windows-x86_64-release
 
 # Build and run tests
-cmake --preset linux-x86_64-debug -DBUILD_TESTS=ON -DENABLE_LOGGING=ON
+cmake --preset linux-x86_64-debug -DBUILD_TESTS=ON
 cmake --build --preset linux-x86_64-debug
 ./build/debug/linux/x86_64/cmake/output
 ```
+
+### Logging and the Two Image Flavors
+
+A release build carries no logging: nothing is written to the console of the process that hosts the image, and no log text is part of it. `ENABLE_LOGGING` is off by default, and a release build with `-DENABLE_LOGGING=ON` is refused at configure time unless `-DALLOW_RELEASE_LOGGING=ON` says the build wants exactly that. After the link, the map file is checked: it must name no `Logger` symbol (and must name one when the build is a logging build, which keeps the check honest). Debug build types log at every level; test images log their results.
+
+| Flavor | Built with | Logs |
+|---|---|---|
+| release | `cmake --preset <target>-release` | nothing |
+| debug | `-DENABLE_LOGGING=ON -DENABLE_DEBUG_LOGGING=ON -DALLOW_RELEASE_LOGGING=ON` on a release preset | every level, to the host's console — hand debugging only |
+
+The log text is inlined into instructions by pic-transform, so it is not visible to a strings scan of the image either way.
+
+### Releases
+
+Two rolling pre-releases are published from `main` on every merge, with the same asset names — the tag is the flavor: **`release`** (the deployed image) and **`debug`** (the logging image). Tagged versions (`v*`) are stable releases of the deployed image. The Python loader downloads `release` by default (`--tag debug` for the logging image).
 
 ### Available Presets
 
@@ -217,7 +232,7 @@ The [library documentation](src/lib/README.md) covers traits-based SHA-2 templat
 
 ### Beacon (Layer 4) — [src/beacon/](src/beacon/README.md)
 
-The [beacon documentation](src/beacon/README.md) covers the full connection pipeline (DNS-over-HTTPS → TCP → TLS 1.3 → HTTP upgrade → WebSocket), command dispatch via function pointer table, per-platform entry point initialization (`force_align_arg_pointer` on x86_64 POSIX, UEFI watchdog disable, context register storage), and streaming JPEG screenshots over WebSocket.
+The [beacon documentation](src/beacon/README.md) covers the full connection pipeline (baked edge addresses, then the resolver → TCP → TLS 1.3 → HTTP upgrade → WebSocket), command dispatch via function pointer table, per-platform entry point initialization (`force_align_arg_pointer` on x86_64 POSIX, UEFI watchdog disable, context register storage), and streaming JPEG screenshots over WebSocket.
 
 ### Tools
 
@@ -542,7 +557,10 @@ Opens a new interactive shell session. The beacon owns slot assignment: it picks
 
 ## Configuration
 
-- **Server URL**: Read at startup from the `W_URL` environment variable (accepted schemes: `ws://`, `wss://`, `http://`, `https://`). There is no fallback — the agent exits if `W_URL` is unset.
+- **Server URL**: Read at startup from the `W_URL` environment variable (accepted schemes: `ws://`, `wss://`, `http://`, `https://`). There is no fallback — the agent gives up at once if `W_URL` is unset.
+- **Dialing a name**: An address literal is dialled directly. A hostname is tried first on five baked Cloudflare edge addresses (the request carries the hostname as SNI and `Host:`; each edge serves every hostname Cloudflare fronts), 3 seconds to connect each, and anything but a WebSocket upgrade counts as a refusal. Only after all five refused does the agent resolve the name (DNS over HTTPS) and dial the answer. A listener fronted by Cloudflare therefore needs no resolver; one that is not costs five quick refusals first. An edge that carried a connection is the first address of the next dial, and a name every edge answered without an upgrade is resolved directly from then on — an attempt that merely failed (a timeout, the network not up yet) is not an answer, and the edges are tried again on the next dial.
+- **Retries**: A dial that fails runs again after 20 s, then 40 s, then 60 s, under one 2-minute clock that bounds every connect, read and pause. When the clock runs out the agent gives up.
+- **`W_RETURN`**: `W_RETURN=1` marks the image as a guest of a host that takes its thread back (an agent that injected it): when the agent gives up, its entry returns to that host instead of ending the process. Without it the process ends, as it does after any session that ran and on an Exit command.
 
 ---
 

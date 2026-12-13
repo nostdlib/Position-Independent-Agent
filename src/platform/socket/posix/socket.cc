@@ -137,6 +137,12 @@ static SSIZE PosixPoll(Pollfd *pfd, USIZE nfds, SSIZE timeoutSec)
 #endif
 }
 
+// --- Milliseconds to the whole seconds the poll calls wait in (never rounded down) ---
+static SSIZE PollSeconds(UINT32 timeoutMs)
+{
+	return (SSIZE)((timeoutMs + 999u) / 1000u);
+}
+
 // ============================================================================
 // Socket implementation
 // ============================================================================
@@ -166,7 +172,7 @@ Result<VOID, Error> Socket::Bind(const SockAddr &socketAddress, [[maybe_unused]]
 	return Result<VOID, Error>::Ok();
 }
 
-Result<VOID, Error> Socket::Open()
+Result<VOID, Error> Socket::Open(UINT32 timeoutMs)
 {
 	SSIZE sockfd = (SSIZE)handle;
 
@@ -200,13 +206,13 @@ Result<VOID, Error> Socket::Open()
 
 	if (result != 0)
 	{
-		// Connect in progress — wait with 5-second timeout
+		// Connect in progress — wait for writability (5-second default, whole seconds)
 		Pollfd pfd;
 		pfd.Fd = (INT32)sockfd;
 		pfd.Events = POLLOUT;
 		pfd.Revents = 0;
 
-		SSIZE pollResult = PosixPoll(&pfd, 1, 5);
+		SSIZE pollResult = PosixPoll(&pfd, 1, PollSeconds(timeoutMs != 0 ? timeoutMs : 5000u));
 		if (pollResult <= 0)
 		{
 			(VOID)PosixFcntl(sockfd, F_SETFL, flags);
@@ -246,9 +252,28 @@ Result<VOID, Error> Socket::Close()
 	return Result<VOID, Error>::Ok();
 }
 
-Result<SSIZE, Error> Socket::Read(Span<CHAR> buffer)
+Result<SSIZE, Error> Socket::Read(Span<CHAR> buffer, UINT32 timeoutMs)
 {
 	SSIZE sockfd = (SSIZE)handle;
+
+	// A bounded read waits for readability first (whole seconds); the receive itself
+	// stays blocking, so a socket that has no limit behaves as before
+	if (timeoutMs != 0)
+	{
+		Pollfd pfd;
+		pfd.Fd = (INT32)sockfd;
+		pfd.Events = 0x0001; // POLLIN
+		pfd.Revents = 0;
+
+		SSIZE pollResult = PosixPoll(&pfd, 1, PollSeconds(timeoutMs));
+		if (pollResult == 0)
+			return Result<SSIZE, Error>::Err(Error::Socket_ReadFailed_Timeout);
+		if (pollResult < 0)
+			return Result<SSIZE, Error>::Err(
+				Error::Posix((UINT32)(-pollResult)),
+				Error::Socket_ReadFailed_Recv);
+	}
+
 	SSIZE result = PosixRecv(sockfd, (PVOID)buffer.Data(), buffer.Size(), 0);
 	if (result < 0)
 	{
@@ -258,6 +283,15 @@ Result<SSIZE, Error> Socket::Read(Span<CHAR> buffer)
 	}
 
 	return Result<SSIZE, Error>::Ok(result);
+}
+
+VOID Socket::Sleep(UINT32 milliseconds)
+{
+	if (milliseconds == 0)
+		return;
+
+	// A poll with no descriptors only waits (whole seconds, like the connect wait)
+	(VOID)PosixPoll(nullptr, 0, PollSeconds(milliseconds));
 }
 
 Result<UINT32, Error> Socket::Write(Span<const CHAR> buffer)

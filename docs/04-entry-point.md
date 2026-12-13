@@ -34,13 +34,13 @@ a runtime environment that does not exist.
 
 ## 2. The ENTRYPOINT Macro
 
-From `src/core/compiler/compiler.h` (lines 99-103):
+From `src/core/compiler/compiler.h`:
 
 ```c
 #if defined(ARCHITECTURE_X86_64) && !defined(PLATFORM_WINDOWS) && !defined(PLATFORM_UEFI)
-#define ENTRYPOINT extern "C" __attribute__((noreturn, force_align_arg_pointer))
+#define ENTRYPOINT extern "C" __attribute__((force_align_arg_pointer))
 #else
-#define ENTRYPOINT extern "C" __attribute__((noreturn))
+#define ENTRYPOINT extern "C"
 #endif
 ```
 
@@ -51,10 +51,13 @@ Each piece exists for a specific reason:
 symbol (via `-e entry_point` on ELF, `/Entry:entry_point` on PE/COFF). If the
 name is mangled, the linker cannot find it. `extern "C"` disables mangling.
 
-**`__attribute__((noreturn))`** -- The entry point ends with `ExitProcess()`,
-which terminates the process. There is nobody to return to. This attribute
-lets the compiler omit the function epilogue. Without it, a `ret` instruction
-would pop a garbage address and jump into the void.
+**The C default calling convention, and no `noreturn`** -- The entry point
+usually ends with `ExitProcess()`, which terminates the process. It has one
+way back, though: an agent that injected the image and set `W_RETURN=1` takes
+its thread back when the image gives up (section 4), so the function keeps a
+real epilogue. A calling-convention attribute would decorate the symbol name
+on 32-bit Windows (`_entry_point@0`), and the ordering files that place the
+entry first (section 9) name it undecorated -- which is why there is none.
 
 **`__attribute__((force_align_arg_pointer))`** -- Only on x86_64 POSIX. Fixes
 a subtle stack alignment problem that deserves its own section.
@@ -127,13 +130,28 @@ ENTRYPOINT INT32 entry_point(VOID)
     SystemTable->BootServices->SetWatchdogTimer(0, 0, 0, nullptr);
 #endif
     INT32 exitCode = start();
+
+    CHAR returnFlag[4];
+    if (exitCode == 0 &&
+        Environment::GetVariable("W_RETURN", Span<CHAR>(returnFlag, sizeof(returnFlag))) > 0 &&
+        returnFlag[0] == '1')
+        return exitCode;
+
     ExitProcess(exitCode);
 }
 ```
 
 Two conditional compilation paths. A forward declaration, a platform-specific
-bootstrap block, and a call to `start()`. That is the entire bridge between
-"raw bytes in memory" and "a working agent."
+bootstrap block, a call to `start()`, and the one way back:
+
+`start()` returns 0 when the listener could not be reached inside the dial's
+time budget, and 1 when a session ran and ended. `W_RETURN=1` in the process
+environment marks the image as a guest of a host that injected it and takes its
+thread back (the C# agent on its native-upgrade arm). For a guest, a give-up
+(0) returns the entry to that host, which goes on running; everything else --
+a session that ran, an Exit command, an owner without the flag -- ends the
+process. That is the entire bridge between "raw bytes in memory" and "a
+working agent."
 
 ---
 
@@ -278,14 +296,19 @@ OS/Firmware/Loader
               +---> start()      [src/beacon/main.cc]
               |        |
               |        +--- register command handlers
-              |        +--- WebSocket connect -> command loop -> reconnect
+              |        +--- dial the listener -> command loop -> re-dial under one 2-minute clock
+              |        |
+              |        +--- 0: the listener was never reached
+              |        +--- 1: a session ran and ended
               |
-              +---> ExitProcess()  [platform-specific, never returns]
+              +---> 0 and W_RETURN=1: return to the host that called the entry
+              +---> otherwise ExitProcess()  [platform-specific, never returns]
 ```
 
-In practice, `start()` never returns because of its `while(1)` loop. The
-`ExitProcess` call is a safety net -- if the loop breaks, the process
-terminates cleanly rather than falling off the end of a `noreturn` function.
+`start()` returns only when the agent is done: a session that ended by an Exit
+command (1), or a listener no dial could reach before the clock ran out (0).
+The entry hands the second case back to a host that asked for it with
+`W_RETURN=1`, and ends the process in every other case.
 
 ---
 
@@ -315,7 +338,8 @@ This is a hard guarantee, not a best-effort hope. See
 | Problem | Solution |
 |---------|----------|
 | No CRT to call `main()` | Custom `entry_point()` with `extern "C"` linkage |
-| Linker might strip unused function | `noreturn` attribute + symbol ordering files |
+| Linker might strip unused function | symbol ordering files |
+| An injected agent must not end its host when it gives up | `W_RETURN=1`: the entry returns to the host (no `noreturn`, the C default convention) |
 | RSP misaligned on x86_64 POSIX entry | `force_align_arg_pointer` attribute |
 | UEFI SystemTable needed globally without `.data` section | Stack-allocated `EFI_CONTEXT`, pointer in CPU register |
 | UEFI watchdog resets machine every 5 min | `SetWatchdogTimer(0, 0, 0, nullptr)` |

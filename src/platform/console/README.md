@@ -60,6 +60,8 @@ Structured logging with ANSI color escapes and timestamps:
 | `Logger::Error` | `\033[0;31m` (red) | `[ERR]` |
 | `Logger::Debug` | `\033[0;36m` (cyan) | `[DBG]` |
 
+`ENABLE_LOGGING` is off by default, so a release build carries no logging at all: configure refuses it without `-DALLOW_RELEASE_LOGGING=ON`, and `cmake/scripts/VerifyLogging.cmake` then checks that the map file names no `Logger` symbol (and names one for a logging build). Debug build types log at every level and test images log their results; the `LOG_DEBUG` lines join through `ENABLE_DEBUG_LOGGING`. A line goes to the console of whatever process hosts the image — which is why the deployed image has none.
+
 When `ENABLE_LOGGING` is disabled at compile time, all logging calls are eliminated — zero overhead.
 
 ## Platform Implementations

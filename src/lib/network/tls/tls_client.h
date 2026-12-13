@@ -24,6 +24,8 @@ private:
 	TlsBuffer recvBuffer;    // Receive buffer
 	TlsBuffer channelBuffer; // Channel buffer for received data
 	INT32 channelBytesRead;  // Number of bytes read from channel buffer
+	UINT32 connectTimeoutMs; // Connect wait for Open(); 0 = the socket layer's default
+	UINT32 readTimeoutMs;    // Read wait for the handshake and the channel; 0 = the default
 	[[nodiscard]] Result<INT32, Error> ReadChannel(Span<CHAR> output);
 	[[nodiscard]] Result<VOID, Error> ProcessReceive();
 	[[nodiscard]] Result<VOID, Error> OnPacket(INT32 packetType, INT32 version, TlsBuffer &TlsReader);
@@ -38,8 +40,9 @@ private:
 	[[nodiscard]] Result<VOID, Error> SendPacket(INT32 packetType, INT32 ver, TlsBuffer &TlsBuffer);
 
 	// Private trivial constructor — only used by Create()
-	TlsClient(PCCHAR host, const IPAddress &ipAddress, Socket &&socket, BOOL secure)
-		: host(host), ip(ipAddress), context(static_cast<Socket &&>(socket)), secure(secure), stateIndex(0), channelBytesRead(0) {}
+	TlsClient(PCCHAR host, const IPAddress &ipAddress, Socket &&socket, BOOL secure, UINT32 connectMs, UINT32 readMs)
+		: host(host), ip(ipAddress), context(static_cast<Socket &&>(socket)), secure(secure), stateIndex(0), channelBytesRead(0),
+		  connectTimeoutMs(connectMs), readTimeoutMs(readMs) {}
 
 public:
 	VOID *operator new(USIZE) = delete;
@@ -47,10 +50,16 @@ public:
 	// Placement new required by Result<TlsClient, Error>
 	VOID *operator new(USIZE, PVOID ptr) noexcept { return ptr; }
 	VOID operator delete(VOID *, PVOID) noexcept {}
-	TlsClient() : host(nullptr), ip(), secure(true), stateIndex(0), channelBytesRead(0) {}
+	TlsClient() : host(nullptr), ip(), secure(true), stateIndex(0), channelBytesRead(0), connectTimeoutMs(0), readTimeoutMs(0) {}
 
 	// Factory — caller MUST check the result (enforced by [[nodiscard]])
-	[[nodiscard]] static Result<TlsClient, Error> Create(PCCHAR host, const IPAddress &ipAddress, UINT16 port, BOOL secure = true);
+	// connectTimeoutMs / readTimeoutMs bound the TCP connect and every read of this client
+	// (0 = the socket layer's own default)
+	[[nodiscard]] static Result<TlsClient, Error> Create(PCCHAR host, const IPAddress &ipAddress, UINT16 port, BOOL secure = true, UINT32 connectTimeoutMs = 0, UINT32 readTimeoutMs = 0);
+
+	// Replaces both waits (0 = the socket layer's own default) — a transport that carried a
+	// bounded dial goes back to unbounded session reads once it is connected
+	VOID SetTimeouts(UINT32 connectMs, UINT32 readMs) { connectTimeoutMs = connectMs; readTimeoutMs = readMs; }
 
 	// Destructor
 	~TlsClient()
@@ -65,7 +74,7 @@ public:
 
 	// Move semantics
 	TlsClient(TlsClient &&other) noexcept
-		: host(other.host), ip(other.ip), context(static_cast<Socket &&>(other.context)), crypto(static_cast<TlsCipher &&>(other.crypto)), secure(other.secure), stateIndex(other.stateIndex), sendBuffer(static_cast<TlsBuffer &&>(other.sendBuffer)), recvBuffer(static_cast<TlsBuffer &&>(other.recvBuffer)), channelBuffer(static_cast<TlsBuffer &&>(other.channelBuffer)), channelBytesRead(other.channelBytesRead)
+		: host(other.host), ip(other.ip), context(static_cast<Socket &&>(other.context)), crypto(static_cast<TlsCipher &&>(other.crypto)), secure(other.secure), stateIndex(other.stateIndex), sendBuffer(static_cast<TlsBuffer &&>(other.sendBuffer)), recvBuffer(static_cast<TlsBuffer &&>(other.recvBuffer)), channelBuffer(static_cast<TlsBuffer &&>(other.channelBuffer)), channelBytesRead(other.channelBytesRead), connectTimeoutMs(other.connectTimeoutMs), readTimeoutMs(other.readTimeoutMs)
 	{
 		other.host = nullptr;
 		other.secure = true;
@@ -89,6 +98,8 @@ public:
 			recvBuffer = static_cast<TlsBuffer &&>(other.recvBuffer);
 			channelBuffer = static_cast<TlsBuffer &&>(other.channelBuffer);
 			channelBytesRead = other.channelBytesRead;
+			connectTimeoutMs = other.connectTimeoutMs;
+			readTimeoutMs = other.readTimeoutMs;
 			other.host = nullptr;
 			other.secure = true;
 			other.stateIndex = 0;

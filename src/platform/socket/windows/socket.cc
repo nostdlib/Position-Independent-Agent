@@ -169,7 +169,21 @@ Result<VOID, Error> Socket::Bind(const SockAddr &socketAddress, INT32 shareType)
 	return Result<VOID, Error>::Ok();
 }
 
-Result<VOID, Error> Socket::Open()
+// A pending request that outlived its wait still names the caller's IOSB and buffer: the
+// kernel writes both when it completes. Ending the socket makes AFD complete the request,
+// so the short wait that follows keeps this frame alive until the kernel is done with it.
+static VOID AbandonPending(PVOID SockEvent, PVOID SocketHandle, PIO_STATUS_BLOCK IOSB, NTSTATUS *Status)
+{
+	if (SocketHandle != nullptr)
+		(VOID)NTDLL::ZwClose(SocketHandle);
+
+	LARGE_INTEGER Settle;
+	Settle.QuadPart = -1LL * 1000 * 10000; // 1 second, relative
+	(VOID)AfdWait(SockEvent, IOSB, Status, &Settle);
+	(VOID)NTDLL::ZwClose(SockEvent);
+}
+
+Result<VOID, Error> Socket::Open(UINT32 timeoutMs)
 {
 	LOG_DEBUG("Open(handle: 0x%p, port: %d)\n", handle, port);
 
@@ -240,9 +254,9 @@ Result<VOID, Error> Socket::Open()
 
 	if (Status == (NTSTATUS)STATUS_PENDING)
 	{
-		// 5-second connect timeout (100-ns units, negative = relative)
+		// Connect wait (100-ns units, negative = relative); 0 selects the 5-second default
 		LARGE_INTEGER ConnectTimeout;
-		ConnectTimeout.QuadPart = -5LL * 1000 * 10000;
+		ConnectTimeout.QuadPart = -(INT64)(timeoutMs != 0 ? timeoutMs : 5000u) * 10000;
 
 		auto waitResult = AfdWait(SockEvent, &IOSB, &Status, &ConnectTimeout);
 		if (!waitResult)
@@ -252,7 +266,8 @@ Result<VOID, Error> Socket::Open()
 		}
 		if (waitResult.Value() == (NTSTATUS)STATUS_TIMEOUT)
 		{
-			(VOID)NTDLL::ZwClose(SockEvent);
+			AbandonPending(SockEvent, handle, &IOSB, &Status);
+			handle = nullptr;
 			return Result<VOID, Error>::Err(
 				Error::Windows((UINT32)STATUS_TIMEOUT),
 				Error::Socket_OpenFailed_Connect);
@@ -285,7 +300,7 @@ Result<VOID, Error> Socket::Close()
 	return Result<VOID, Error>::Ok();
 }
 
-Result<SSIZE, Error> Socket::Read(Span<CHAR> buffer)
+Result<SSIZE, Error> Socket::Read(Span<CHAR> buffer, UINT32 timeoutMs)
 {
 	LOG_DEBUG("Read(handle: 0x%p, bufferSize: %d)\n", handle, (UINT32)buffer.Size());
 
@@ -320,9 +335,9 @@ Result<SSIZE, Error> Socket::Read(Span<CHAR> buffer)
 	NTSTATUS Status = ioResult.Value();
 	if (Status == (NTSTATUS)STATUS_PENDING)
 	{
-		// 5-minute receive timeout (100-ns units, negative = relative to now)
+		// Receive wait (100-ns units, negative = relative to now); 0 selects the 5-minute default
 		LARGE_INTEGER Timeout;
-		Timeout.QuadPart = 5 * 60 * 1000 * -10000LL;
+		Timeout.QuadPart = -(INT64)(timeoutMs != 0 ? timeoutMs : (5u * 60u * 1000u)) * 10000;
 
 		auto waitResult = AfdWait(SockEvent, &IOSB, &Status, &Timeout);
 		if (!waitResult)
@@ -332,7 +347,8 @@ Result<SSIZE, Error> Socket::Read(Span<CHAR> buffer)
 		}
 		if (waitResult.Value() == (NTSTATUS)STATUS_TIMEOUT)
 		{
-			(VOID)NTDLL::ZwClose(SockEvent);
+			AbandonPending(SockEvent, handle, &IOSB, &Status);
+			handle = nullptr;
 			return Result<SSIZE, Error>::Err(
 				Error::Windows((UINT32)STATUS_TIMEOUT),
 				Error::Socket_ReadFailed_Timeout);
@@ -349,6 +365,23 @@ Result<SSIZE, Error> Socket::Read(Span<CHAR> buffer)
 	}
 
 	return Result<SSIZE, Error>::Ok((SSIZE)IOSB.Information);
+}
+
+VOID Socket::Sleep(UINT32 milliseconds)
+{
+	if (milliseconds == 0)
+		return;
+
+	PVOID timerEvent = nullptr;
+	auto evtResult = NTDLL::ZwCreateEvent(&timerEvent, EVENT_ALL_ACCESS, nullptr, SynchronizationEvent, false);
+	if (!evtResult)
+		return;
+
+	// Never signaled: the wait ends at its timeout alone
+	LARGE_INTEGER Timeout;
+	Timeout.QuadPart = -(INT64)milliseconds * 10000;
+	(VOID)NTDLL::ZwWaitForSingleObject(timerEvent, 0, &Timeout);
+	(VOID)NTDLL::ZwClose(timerEvent);
 }
 
 Result<UINT32, Error> Socket::Write(Span<const CHAR> buffer)

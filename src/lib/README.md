@@ -136,6 +136,28 @@ DNS queries sent over HTTPS (RFC 8484) to prevent DNS snooping:
 
 Short-circuits IP literals and `"localhost"` (any letter case) → no network access. IPv6 literals are recognized only in hex-groups form (`::1`, `2001:db8::1`); the mixed form with an embedded dotted-decimal tail (`::ffff:192.0.2.1`, RFC 4291 Section 2.2 form 3) is not parsed and resolves through DoH like any other name. The literal shortcut applies to A/AAAA queries only — other record types fail fast for literal hosts, and no `localhost`-family query of any type is ever forwarded upstream: `localhost` itself and any well-formed name ending `.localhost` (RFC 1035 labels, trailing root dot tolerated) answer loopback for A/AAAA and fail fast otherwise (RFC 6761 Section 6.3).
 
+## Dial Plan: Edge Addresses First, the Resolver After
+
+**File:** `network/websocket/dial_plan.h`
+
+A listener NAME becomes an address without depending on a resolver being reachable:
+
+```
+DialEdgesThenResolve(host, edges, ...)
+  1. The edge address that carried an earlier connection of this process (if any)
+  2. Every baked edge address, in order (five Cloudflare addresses):
+       TCP connect (3 s) -> TLS with the hostname as SNI -> HTTP upgrade with Host
+       anything but a 101 = refused -> next address
+  3. Only once all of them refused: DnsClient::Resolve() -> dial the answer
+```
+
+The hostname travels in the request, so an edge serves every hostname its network fronts. An
+address that was accepted is remembered for the next dial; a name every edge ANSWERED without
+an upgrade skips them from then on (a failed attempt is not an answer: the network may not be
+up yet). A `DialBudget` is a monotonic clock every wait of the dial is cut to, and
+the dial ends between attempts once it has run out. The plan is one template over two
+callables, so the agent and its tests run the same sequence.
+
 ## HTTP/1.1 Client
 
 **File:** `network/http/http_client.h`

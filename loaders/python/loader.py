@@ -12,9 +12,11 @@ Usage:
     # Local file (requires --arch):
     python loader.py --arch x86_64 output.bin
 
-    # Remote (auto-detects platform, defaults to preview tag):
+    # Remote (auto-detects platform, defaults to the rolling `release` tag — the
+    # deployed image, which logs nothing; `debug` is the logging image):
     python loader.py
-    python loader.py --tag v0.0.1-alpha.1
+    python loader.py --tag debug
+    python loader.py --tag v1.0.0
 
     # Remote with explicit arch override:
     python loader.py --arch aarch64 --tag v1.0.0
@@ -197,7 +199,8 @@ def _http_get(url):
         resp.close()
 
 
-DEFAULT_TAG = "preview"
+# The rolling `release` tag: the deployed image. (`debug` is the logging image.)
+DEFAULT_TAG = "release"
 
 
 def download(platform_name, arch, tag):
@@ -508,7 +511,7 @@ def main():
     parser.add_option('--arch', choices=list(ARCH.keys()),
                       help='Target architecture (required for local files, optional for remote)')
     parser.add_option('--tag', default=None,
-                      help='GitHub release tag (default: preview)')
+                      help='GitHub release tag (default: release; debug is the logging image)')
     opts, positional = parser.parse_args()
 
     shellcode_path = positional[0] if positional else None

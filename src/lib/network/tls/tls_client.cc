@@ -612,7 +612,7 @@ Result<VOID, Error> TlsClient::ProcessReceive()
 		return Result<VOID, Error>::Err(checkResult, Error::Tls_ProcessReceiveFailed);
 	// GetBuffer() + GetSize() is the end of the live region, so the socket read
 	// appends after any unconsumed bytes (which CheckSize just made room for)
-	auto readResult = context.Read(Span<CHAR>(recvBuffer.GetBuffer() + recvBuffer.GetSize(), 4096 * 4));
+	auto readResult = context.Read(Span<CHAR>(recvBuffer.GetBuffer() + recvBuffer.GetSize(), 4096 * 4), readTimeoutMs);
 	if (!readResult)
 	{
 		LOG_DEBUG("Failed to read data from socket for client: %p", this);
@@ -703,7 +703,7 @@ Result<VOID, Error> TlsClient::Open()
 
 	crypto.Reset();
 
-	auto openResult = context.Open();
+	auto openResult = context.Open(connectTimeoutMs);
 	if (!openResult)
 	{
 		// Silent: dual-stack callers fall back to the other family here; the
@@ -818,7 +818,7 @@ Result<SSIZE, Error> TlsClient::Read(Span<CHAR> buffer)
 {
 	if (!secure)
 	{
-		auto readResult = context.Read(buffer);
+		auto readResult = context.Read(buffer, readTimeoutMs);
 		if (!readResult)
 		{
 			return Result<SSIZE, Error>::Err(readResult, Error::Tls_ReadFailed_Receive);
@@ -854,12 +854,12 @@ Result<SSIZE, Error> TlsClient::Read(Span<CHAR> buffer)
 /// @param port The port number of the server to connect to
 /// @param secure Whether to use TLS handshake or plain TCP
 /// @return Ok(TlsClient) on success, or Err with Tls_CreateFailed on failure
-Result<TlsClient, Error> TlsClient::Create(PCCHAR host, const IPAddress &ipAddress, UINT16 port, BOOL secure)
+Result<TlsClient, Error> TlsClient::Create(PCCHAR host, const IPAddress &ipAddress, UINT16 port, BOOL secure, UINT32 connectTimeoutMs, UINT32 readTimeoutMs)
 {
 	auto socketResult = Socket::Create(ipAddress, port);
 	if (!socketResult)
 		return Result<TlsClient, Error>::Err(socketResult, Error::Tls_CreateFailed);
 
-	TlsClient client(host, ipAddress, static_cast<Socket &&>(socketResult.Value()), secure);
+	TlsClient client(host, ipAddress, static_cast<Socket &&>(socketResult.Value()), secure, connectTimeoutMs, readTimeoutMs);
 	return Result<TlsClient, Error>::Ok(static_cast<TlsClient &&>(client));
 }

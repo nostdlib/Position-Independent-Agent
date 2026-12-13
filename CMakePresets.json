@@ -19,6 +19,8 @@
 
     { "name": "app-tests",  "hidden": true, "cacheVariables": { "BUILD_TESTS": "ON", "ENABLE_LOGGING": "ON", "PIR_LOG_LEVEL": "STATUS" } },
 
+    { "name": "debug-flavor", "hidden": true, "cacheVariables": { "ENABLE_LOGGING": "ON", "ENABLE_DEBUG_LOGGING": "ON", "ALLOW_RELEASE_LOGGING": "ON" } },
+
     { "name": "logging-on",  "hidden": true, "cacheVariables": { "ENABLE_LOGGING": "ON" } },
     { "name": "logging-off", "hidden": true, "cacheVariables": { "ENABLE_LOGGING": "OFF" } },
     { "name": "log-quiet",   "hidden": true, "cacheVariables": { "PIR_LOG_LEVEL": "QUIET" } },
@@ -43,7 +45,7 @@
     { "name": "arch-mips64",  "hidden": true, "cacheVariables": { "ARCHITECTURE": "mips64" } },
     { "name": "arch-mips",    "hidden": true, "cacheVariables": { "ARCHITECTURE": "mips" } },
 
-    { "name": "type-debug",   "hidden": true, "cacheVariables": { "BUILD_TYPE": "debug",   "OPTIMIZATION_LEVEL": "O0" } },
+    { "name": "type-debug",   "hidden": true, "cacheVariables": { "BUILD_TYPE": "debug",   "OPTIMIZATION_LEVEL": "O0", "ENABLE_LOGGING": "ON", "ENABLE_DEBUG_LOGGING": "ON" } },
     { "name": "type-release", "hidden": true, "cacheVariables": { "BUILD_TYPE": "release", "OPTIMIZATION_LEVEL": "O3" } },
 
     {

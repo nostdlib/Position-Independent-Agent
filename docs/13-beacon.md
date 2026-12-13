@@ -57,21 +57,35 @@ answers those command ids with `StatusUnknownCommand`.
 
 This array lives on the stack. That matters -- see section 2.
 
-**Step 2 -- Connect (lines 76-88):**
+**Step 2 -- Connect:**
 
 The outer `while (!context.shouldExit)` loop runs until the operator sends an
-`Exit` command (otherwise it reconnects forever). Each iteration attempts a WebSocket
+`Exit` command. Each iteration of the loop inside it attempts a WebSocket
 connection to the relay:
 
 ```cpp
-auto createResult = WebSocketClient::Create(url);
+auto createResult = WebSocketClient::Create(urlSpan, identityHeaders, &dialMemory, &budget);
 ```
 
-That single call hides an entire chain: DNS resolution, TCP connect, TLS
-handshake, HTTP upgrade, WebSocket handshake. If any step fails, the agent
-logs the failure and loops back. There is no backoff in the current code -- it
-retries immediately. Each connection attempt is completely stateless. No cached
-sessions, no leftover context from the previous attempt.
+That single call hides an entire chain: the dial plan (five baked edge
+addresses first, the resolver only once all of them refused the name), TCP
+connect, TLS handshake, HTTP upgrade, WebSocket handshake. If it fails, the
+agent logs the failure, pauses, and runs the whole ladder again.
+
+One clock (`DialBudget`, 2 minutes) starts with the first attempt of a dial.
+Every connect, read and pause is cut to what it leaves. The pause grows with
+each failure -- 20 s, then 40 s, then 60 s -- and when the clock runs out the
+agent gives up: `start()` returns 0, and the entry either returns to a host
+that injected it (`W_RETURN=1`) or ends the process (see
+[04 - Entry Point](04-entry-point.md)). A session that ran starts its next
+dial with a fresh clock.
+
+What one attempt leaves for the next is only what the dial learned about the
+listener: an edge address that carried a connection is the first address of the
+next dial, and a name every edge ANSWERED without an upgrade is resolved directly
+from then on. A failed attempt is not an answer -- the network may not be up
+yet -- so it leaves the edges in every later dial. The
+session itself is never carried over -- no cached session, no leftover context.
 
 **Step 3 -- Message loop (lines 91-145):**
 
@@ -99,8 +113,9 @@ After the handler returns, the response is sent back over WebSocket and then
 `delete[]`'d. If the read or write fails, the inner loop breaks and the agent
 reconnects from scratch.
 
-Two things to internalize: the agent never voluntarily exits, and every
-reconnection starts with a blank slate.
+Two things to internalize: the agent exits only when no dial reaches the
+listener inside its clock, or when the operator's `Exit` says so -- and every
+reconnection starts with a blank session.
 
 ---
 

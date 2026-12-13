@@ -13,6 +13,8 @@
  *   ByteQueueTests         - ByteQueue container tests
  *   Djb2Tests              - Hash function tests
  *   DnsTests               - DNS resolution tests (DoT, DoH JSON, DoH binary)
+ *   DialPlanTests          - How a listener name becomes a connection: edge addresses first,
+ *                           the resolver after (hermetic: recording fakes, no network)
  *   DoubleTests            - Floating-point tests
  *   EccTests               - Elliptic Curve Cryptography tests (ECDH key exchange)
  *   EnvironmentTests       - Environment variable and platform identification tests
@@ -69,6 +71,7 @@
 #include "byte_queue_tests.h"
 #include "djb2_tests.h"
 #include "dns_tests.h"
+#include "dial_plan_tests.h"
 #include "double_tests.h"
 #include "ecc_tests.h"
 #include "file_system_tests.h"
@@ -155,6 +158,10 @@ static BOOL RunPIRTests()
 	// RUNTIME - TLS buffer mechanics (pure memory logic, no sockets involved,
 	// so it also runs on MIPS)
 	RunTestSuite<TlsBufferTests>(allPassed);
+
+	// RUNTIME - Dial plan: the order of edge addresses and resolver, over recording fakes
+	// (no socket, no resolver, so it runs on every arch, MIPS included)
+	RunTestSuite<DialPlanTests>(allPassed);
 
 	// RUNTIME - Cryptography
 	RunTestSuite<EccTests>(allPassed);

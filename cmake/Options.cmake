@@ -20,13 +20,32 @@ set(PLATFORM "windows" CACHE STRING "Target: windows, linux, uefi")
 set(BUILD_TYPE "release" CACHE STRING "Build type: debug, release")
 set(OPTIMIZATION_LEVEL "" CACHE STRING "Override optimization level (e.g., O2, Os)")
 option(BUILD_TESTS "Build tests instead of beacon" OFF)
-option(ENABLE_LOGGING "Enable logging macros" ON)
+option(ENABLE_LOGGING "Enable logging macros" OFF)
+option(ENABLE_DEBUG_LOGGING "Also compile LOG_DEBUG lines into the target (needs ENABLE_LOGGING)" OFF)
 option(NO_SYSCALL "Use direct ntdll exports instead of indirect syscalls (Windows only)" OFF)
+
+# A deployed agent does not log: the lines go to the host's console when it has one and
+# their text is part of the image. ENABLE_LOGGING therefore defaults to OFF, the debug
+# presets turn it on, and a release build refuses it (below) unless the build says it
+# wants exactly that — the rolling `debug` flavor, a release-optimized image that is still
+# position-independent and prints every level.
+option(ALLOW_RELEASE_LOGGING "Permit ENABLE_LOGGING in a release build (a deliberate logging image)" OFF)
 
 # Normalize inputs
 string(TOLOWER "${ARCHITECTURE}" PIR_ARCH)
 string(TOLOWER "${PLATFORM}" PIR_PLATFORM)
 string(TOLOWER "${BUILD_TYPE}" PIR_BUILD_TYPE)
+
+# A release build carries no logging unless it says so. Test images are not deployed and
+# print their results through the same macros.
+if(PIR_BUILD_TYPE STREQUAL "release" AND ENABLE_LOGGING AND NOT BUILD_TESTS AND NOT ALLOW_RELEASE_LOGGING)
+    message(FATAL_ERROR
+        "[pir] A release build carries no logging, but ENABLE_LOGGING is ON.\n"
+        "Logging writes to the console of whatever process hosts the image and carries its\n"
+        "text inside the image, so it does not belong in a deployed agent. Leave the option\n"
+        "out (or start from a fresh build directory when it is left over in a CMake cache).\n"
+        "A deliberate logging image passes -DALLOW_RELEASE_LOGGING=ON.")
+endif()
 
 # Validate inputs
 set(_valid_archs i386 x86_64 armv7a aarch64 riscv32 riscv64 mips64 mips)
@@ -84,9 +103,9 @@ if(PIR_BUILD_TYPE STREQUAL "debug")
 endif()
 if(ENABLE_LOGGING)
     list(APPEND PIR_DEFINES ENABLE_LOGGING)
-    # LOG_DEBUG is gated on ENABLE_DEBUG_LOGGING (logger.h); PIR_LOG_LEVEL=DEBUG
-    # is what turns those calls on for the target, not just for CMake messages.
-    if(_pir_log_level STREQUAL "DEBUG")
+    # LOG_DEBUG is gated on ENABLE_DEBUG_LOGGING (logger.h): its own option, or the build
+    # system's DEBUG message level, which turns those calls on for the target as well.
+    if(ENABLE_DEBUG_LOGGING OR _pir_log_level STREQUAL "DEBUG")
         list(APPEND PIR_DEFINES ENABLE_DEBUG_LOGGING)
     endif()
 endif()

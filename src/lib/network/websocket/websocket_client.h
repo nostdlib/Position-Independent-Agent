@@ -15,6 +15,7 @@
 #include "platform/platform.h"
 #include "core/containers/buffer.h"
 #include "lib/network/tls/tls_client.h"
+#include "lib/network/websocket/dial_plan.h"
 
 /**
  * @brief WebSocket frame opcodes
@@ -188,13 +189,17 @@ private:
 	 * @param path Request target (the agent leg is "/" — relay root)
 	 * @param extraHeaders Optional extra header lines, each CRLF-terminated, no leading
 	 *        CRLF (one is written before them). May be empty.
+	 * @param timeouts The connect and read waits of this dial (the transport was created
+	 *        with them); the IPv4 fallback transport takes the same ones. Once the server
+	 *        answers 101 the transport goes back to the socket layer's own waits, so an
+	 *        idle session is never cut short by a dial bound.
 	 *
 	 * @see RFC 6455 Section 4 — Opening Handshake
 	 *      https://datatracker.ietf.org/doc/html/rfc6455#section-4
 	 * @see RFC 6455 Section 4.1 — Client Requirements
 	 *      https://datatracker.ietf.org/doc/html/rfc6455#section-4.1
 	 */
-	[[nodiscard]] Result<VOID, Error> Open(PCCHAR path, Span<const CHAR> extraHeaders = Span<const CHAR>());
+	[[nodiscard]] Result<VOID, Error> Open(PCCHAR path, Span<const CHAR> extraHeaders = Span<const CHAR>(), DialTimeouts timeouts = DialTimeouts());
 
 	/**
 	 * @brief Reads exactly buffer.Size() bytes from the TLS transport
@@ -310,13 +315,21 @@ public:
 	 * @param url WebSocket URL (e.g., "wss://example.com/path")
 	 * @param extraHeaders Optional extra header lines for the upgrade request (CRLF-terminated,
 	 *        no leading CRLF) — the agent's identity headers on the root (/) upgrade
+	 * @param memory What this process remembers about the listener between dials (optional;
+	 *        see DialEdgesThenResolve)
+	 * @param budget The dial's clock (optional): every connect and read of the dial is cut to
+	 *        what it leaves, and the dial ends between attempts once it has run out
 	 * @return Ok(WebSocketClient) in the OPEN state, or Err on parse/DNS/TLS/handshake failure
 	 *
 	 * @details Performs the full connection sequence:
 	 *   1. Parses the URL into host, path, port, and secure flag via HttpClient::ParseUrl
-	 *   2. Resolves the hostname via DnsClient::Resolve (AAAA first, A fallback)
-	 *   3. Creates the TLS transport via TlsClient::Create (with IPv4 fallback)
-	 *   4. Performs the WebSocket opening handshake (RFC 6455 Section 4)
+	 *   2. An address literal is dialled directly: no edge address, no resolver
+	 *   3. A hostname goes through DialEdgesThenResolve — the baked edge addresses first
+	 *      (3 s to connect, 10 s for the handshake and the answer, each), and only after all
+	 *      of them refused the name does DnsClient::Resolve run (AAAA first, A fallback)
+	 *   4. Every address is dialled the same way: TlsClient::Create, then the WebSocket
+	 *      opening handshake (RFC 6455 Section 4). Only the completed upgrade (HTTP 101)
+	 *      counts as accepted; a dropped handshake or any other answer is a refusal.
 	 *
 	 * The path component is only needed during the handshake and is not stored in the client,
 	 * keeping the object size small.
@@ -326,7 +339,7 @@ public:
 	 * @see RFC 6455 Section 4 — Opening Handshake
 	 *      https://datatracker.ietf.org/doc/html/rfc6455#section-4
 	 */
-	[[nodiscard]] static Result<WebSocketClient, Error> Create(Span<const CHAR> url, Span<const CHAR> extraHeaders = Span<const CHAR>());
+	[[nodiscard]] static Result<WebSocketClient, Error> Create(Span<const CHAR> url, Span<const CHAR> extraHeaders = Span<const CHAR>(), DialMemory *memory = nullptr, const DialBudget *budget = nullptr);
 
 	/** @brief Returns true if the underlying TLS transport is valid */
 	constexpr BOOL IsValid() const { return tlsContext.IsValid(); }

@@ -158,9 +158,9 @@ For more information, see the [VSCode WSL documentation](https://code.visualstud
 │   ├── Common.cmake           # Shared CMake functions
 │   ├── CompilerFlags.cmake    # Clang/LLVM flags (C++23, -nostdlib, PIC)
 │   ├── Logging.cmake          # Log level configuration
-│   ├── Options.cmake          # CMake options (BUILD_TESTS, ENABLE_LOGGING)
+│   ├── Options.cmake          # CMake options (BUILD_TESTS, ENABLE_LOGGING, ALLOW_RELEASE_LOGGING)
 │   ├── PICTransform.cmake     # pic-transform LLVM pass integration
-│   ├── PostBuild.cmake        # Post-build PIC verification step
+│   ├── PostBuild.cmake        # Post-build PIC and logging verification steps
 │   ├── Sources.cmake          # Source file collection & platform filtering
 │   ├── Target.cmake           # Executable definition & post-build verification
 │   ├── Toolchain.cmake        # Compiler detection
@@ -365,20 +365,23 @@ To add a new command:
 
 ## Testing
 
-The project has 30 test suites covering all layers (core, platform, lib). Tests are built as a separate executable using the same codebase.
+The project has 38 test suites covering all layers (core, platform, lib). Tests are built as a separate executable using the same codebase.
 
 #### Build and run tests
 
 ```bash
-cmake --preset linux-x86_64-debug -DBUILD_TESTS=ON -DENABLE_LOGGING=ON
+cmake --preset linux-x86_64-debug -DBUILD_TESTS=ON
 cmake --build --preset linux-x86_64-debug
 ./build/debug/linux/x86_64/cmake/output
 ```
 
+The `test-<target>-release` presets build the same suite as a position-independent image (logging on, so the results print), which is how CI runs it through the loader.
+
 **Options:**
 - `-DBUILD_TESTS=ON` — compile test suite instead of the beacon
-- `-DENABLE_LOGGING=ON` — include logging output (recommended for debugging)
-- `-DPIR_LOG_LEVEL=STATUS|VERBOSE|DEBUG|QUIET` — set log verbosity
+- `-DENABLE_LOGGING=ON` — include logging output (debug build types and test images have it on; a release build refuses it without `-DALLOW_RELEASE_LOGGING=ON`, see [Logging and the two image flavors](README.md#logging-and-the-two-image-flavors))
+- `-DENABLE_DEBUG_LOGGING=ON` — also compile the `LOG_DEBUG` lines into the image
+- `-DPIR_LOG_LEVEL=STATUS|VERBOSE|DEBUG|QUIET` — the build system's own message verbosity (`DEBUG` also compiles the `LOG_DEBUG` lines into the image)
 
 Test files are header-only (`tests/*_tests.h`) and use a lightweight test framework (`tests/tests.h`) with macros like `TEST_EQUAL`, `TEST_TRUE`, `TEST_FALSE`.
 

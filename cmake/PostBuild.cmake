@@ -26,6 +26,7 @@ function(pir_add_postbuild target_name)
         pir_log_verbose("  1. Extract .text section -> .bin")
         pir_log_verbose("  2. Base64 encode -> .b64.txt")
         pir_log_verbose("  3. Verify PIC mode (no data sections)")
+        pir_log_verbose("  4. Verify logging (none in the image unless the build asks for it)")
     endif()
     pir_log_debug("Post-build input: ${_out}${PIR_EXT}")
 
@@ -57,6 +58,12 @@ function(pir_add_postbuild target_name)
             COMMAND ${CMAKE_COMMAND}
                 -DMAP_FILE="${PIR_MAP_FILE}"
                 -P "${PIR_ROOT_DIR}/cmake/scripts/VerifyPICMode.cmake"
+            # The image names no logging code unless the build asked for logging — and names
+            # it when it did, which keeps this check honest
+            COMMAND ${CMAKE_COMMAND}
+                -DMAP_FILE="${PIR_MAP_FILE}"
+                -DLOGGING_EXPECTED=${ENABLE_LOGGING}
+                -P "${PIR_ROOT_DIR}/cmake/scripts/VerifyLogging.cmake"
         )
     endif()
 

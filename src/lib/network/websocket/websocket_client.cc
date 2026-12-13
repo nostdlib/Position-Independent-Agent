@@ -16,7 +16,7 @@
  * Falls back to IPv4 if the initial IPv6 connection attempt fails.
  * @see https://datatracker.ietf.org/doc/html/rfc6455#section-4
  */
-Result<VOID, Error> WebSocketClient::Open(PCCHAR path, Span<const CHAR> extraHeaders)
+Result<VOID, Error> WebSocketClient::Open(PCCHAR path, Span<const CHAR> extraHeaders, DialTimeouts timeouts)
 {
 	BOOL isSecure = tlsContext.IsSecure();
 	LOG_DEBUG("Opening WebSocket client to %s:%u%s (secure: %s)", hostName, port, path, isSecure ? "true" : "false");
@@ -37,7 +37,7 @@ Result<VOID, Error> WebSocketClient::Open(PCCHAR path, Span<const CHAR> extraHea
 		ipAddress = dnsResult.Value();
 
 		(VOID)tlsContext.Close();
-		auto tlsResult = TlsClient::Create(hostName, ipAddress, port, isSecure);
+		auto tlsResult = TlsClient::Create(hostName, ipAddress, port, isSecure, timeouts.ConnectMs, timeouts.ReadMs);
 		if (!tlsResult)
 		{
 			LOG_ERROR("Failed to create TLS client for IPv4 fallback (error: %e)", tlsResult.Error());
@@ -116,7 +116,9 @@ Result<VOID, Error> WebSocketClient::Open(PCCHAR path, Span<const CHAR> extraHea
 		return Result<VOID, Error>::Err(headerResult, Error::Ws_HandshakeFailed);
 	}
 
+	// Connected: the session keeps the socket layer's own waits, not the dial's bounds
 	isConnected = true;
+	tlsContext.SetTimeouts(0, 0);
 	return Result<VOID, Error>::Ok();
 }
 
@@ -548,13 +550,21 @@ Result<WebSocketMessage, Error> WebSocketClient::Read()
 /**
  * @brief Factory method — creates and connects a WebSocketClient from a ws:// or wss:// URL
  * @param url WebSocket URL (ws:// or wss://)
- * @return Ok(WebSocketClient) in the OPEN state, or Err on parse/DNS/TLS/handshake failure
+ * @param extraHeaders Identity header lines carried on the upgrade request
+ * @param memory What this process remembers about the listener between dials (optional)
+ * @param budget The dial's clock (optional)
+ * @return Ok(WebSocketClient) in the OPEN state, or Err on parse/dial/TLS/handshake failure
  *
  * @details Performs the full connection sequence:
  *   1. Parses the URL into host, path, port, and secure flag via HttpClient::ParseUrl
- *   2. Resolves the hostname to an IP address via DnsClient::Resolve (AAAA first, A fallback)
- *   3. Creates the TLS transport via TlsClient::Create (with IPv4 fallback on IPv6 failure)
- *   4. Performs the WebSocket opening handshake (RFC 6455 Section 4)
+ *   2. Finds an address: directly for an address literal; for a hostname through
+ *      DialEdgesThenResolve — the baked edge addresses first, and only once every one of
+ *      them has been tried (or answered without an upgrade on an earlier dial) does
+ *      DnsClient::Resolve run (AAAA first, A fallback)
+ *   3. For the address: creates the TLS transport via TlsClient::Create (with an IPv4
+ *      fallback on IPv6 failure) with the waits that apply to the attempt
+ *   4. Performs the WebSocket opening handshake (RFC 6455 Section 4) — the completed
+ *      upgrade is what makes the address count as accepted
  *
  * The path component lives only on this function's stack frame and is not stored
  * in the returned client, keeping the object size small.
@@ -562,7 +572,7 @@ Result<WebSocketMessage, Error> WebSocketClient::Read()
  * @see https://datatracker.ietf.org/doc/html/rfc6455#section-3
  * @see https://datatracker.ietf.org/doc/html/rfc6455#section-4
  */
-Result<WebSocketClient, Error> WebSocketClient::Create(Span<const CHAR> url, Span<const CHAR> extraHeaders)
+Result<WebSocketClient, Error> WebSocketClient::Create(Span<const CHAR> url, Span<const CHAR> extraHeaders, DialMemory *memory, const DialBudget *budget)
 {
 	CHAR host[254];
 	CHAR parsedPath[2048];
@@ -576,38 +586,86 @@ Result<WebSocketClient, Error> WebSocketClient::Create(Span<const CHAR> url, Spa
 	}
 
 	Span<const CHAR> hostSpan(host, StringUtils::Length(host));
-	auto dnsResult = DnsClient::Resolve(hostSpan);
-	if (!dnsResult)
-	{
-		LOG_ERROR("Failed to resolve hostname %s (error: %e)", host, dnsResult.Error());
-		return Result<WebSocketClient, Error>::Err(dnsResult, Error::Ws_CreateFailed);
-	}
-	auto& ip = dnsResult.Value();
 
-	auto tlsResult = TlsClient::Create(host, ip, port, isSecure);
-
-	// IPv6 socket creation can fail on platforms without IPv6 support (e.g. UEFI)
-	if (!tlsResult && ip.IsIPv6())
+	// Without a clock a wish is used as it is (0 keeps the transport's own wait); under one
+	// every wait is the wish, else its default, cut to what the clock leaves
+	auto bound = [&](UINT32 wishMs, UINT32 defaultMs) -> UINT32
 	{
-		auto dnsResultV4 = DnsClient::Resolve(hostSpan, DnsRecordType::A);
-		if (dnsResultV4)
+		return budget ? budget->Bound(wishMs, defaultMs) : wishMs;
+	};
+
+	// One address, one transport, one opening handshake. An edge attempt is bounded on both
+	// waits; the resolved address keeps the transport's connect wait and, under a clock, has
+	// its handshake bounded too. Only the completed upgrade counts as accepted.
+	auto dialAddress = [&](const CHAR *, const IPAddress &address, BOOL isEdge, DialTrace *trace) -> Result<WebSocketClient, Error>
+	{
+		DialTimeouts timeouts;
+		if (isEdge)
 		{
-			ip = dnsResultV4.Value();
-			tlsResult = TlsClient::Create(host, ip, port, isSecure);
+			timeouts.ConnectMs = bound(EdgeConnectMs, EdgeConnectMs);
+			timeouts.ReadMs = bound(EdgeReadMs, EdgeReadMs);
 		}
-	}
+		else
+		{
+			timeouts.ConnectMs = bound(0, ResolvedConnectMs);
+			timeouts.ReadMs = bound(0, ResolvedHandshakeMs);
+		}
 
-	if (!tlsResult)
-	{
-		LOG_ERROR("Failed to create TCP/TLS transport to %s:%u (error: %e)", host, port, tlsResult.Error());
-		return Result<WebSocketClient, Error>::Err(tlsResult, Error::Ws_CreateFailed);
-	}
+		IPAddress target = address;
+		auto tlsResult = TlsClient::Create(host, target, port, isSecure, timeouts.ConnectMs, timeouts.ReadMs);
 
-	WebSocketClient client(host, ip, port, static_cast<TlsClient &&>(tlsResult.Value()));
+		// IPv6 socket creation can fail on platforms without IPv6 support (e.g. UEFI): the
+		// resolved address falls back to IPv4. An edge address is IPv4 already.
+		if (!tlsResult && target.IsIPv6() && !isEdge)
+		{
+			auto dnsResultV4 = DnsClient::Resolve(hostSpan, DnsRecordType::A, budget);
+			if (dnsResultV4)
+			{
+				target = dnsResultV4.Value();
+				tlsResult = TlsClient::Create(host, target, port, isSecure, timeouts.ConnectMs, timeouts.ReadMs);
+			}
+		}
 
-	auto openResult = client.Open(parsedPath, extraHeaders);
-	if (!openResult)
-		return Result<WebSocketClient, Error>::Err(openResult, Error::Ws_CreateFailed);
+		if (!tlsResult)
+		{
+			LOG_DEBUG("Transport to the address could not be created (error: %e)", tlsResult.Error());
+			return Result<WebSocketClient, Error>::Err(tlsResult, Error::Ws_CreateFailed);
+		}
+		WebSocketClient client(host, target, port, static_cast<TlsClient &&>(tlsResult.Value()));
+		auto openResult = client.Open(parsedPath, extraHeaders, timeouts);
+		if (!openResult)
+		{
+			LOG_DEBUG("Address did not complete the upgrade (error: %e)", openResult.Error());
 
-	return Result<WebSocketClient, Error>::Ok(static_cast<WebSocketClient &&>(client));
+			// An answer that is not an upgrade is the edge saying it does not serve the name.
+			// A connect or a read that failed says nothing (the network may not be up yet),
+			// so only the answered case counts towards leaving the edges out of later dials.
+			const Error &cause = openResult.Error();
+			if (isEdge && trace &&
+				cause.Code == Error::Ws_HandshakeFailed && cause.Depth >= 1 &&
+				cause.InnerCodes[0] == (UINT32)Error::Http_ReadHeadersFailed_Status)
+				trace->EdgeAnswers++;
+
+			return Result<WebSocketClient, Error>::Err(openResult, Error::Ws_CreateFailed);
+		}
+		return Result<WebSocketClient, Error>::Ok(static_cast<WebSocketClient &&>(client));
+	};
+
+	// An address literal is dialled directly: no edge address, no resolver
+	auto literal = IPAddress::FromString(hostSpan);
+	if (literal)
+		return dialAddress(host, literal.Value(), false, nullptr);
+
+	// A loopback name never leaves the machine either
+	IPAddress edges[EdgeAddressCount];
+	USIZE edgeCount = IsLocalHostName(host) ? 0 : EdgeAddressCount;
+	GetEdgeAddresses(edges, edgeCount);
+
+	// What the dial did is how the plan tells an edge that answered from one that failed to
+	// answer, so the dial always runs with a trace
+	DialTrace trace;
+
+	return DialEdgesThenResolve(
+		host, edges, edgeCount, memory, budget, &trace, dialAddress,
+		[&](const CHAR *) { return DnsClient::Resolve(hostSpan, DnsRecordType::AAAA, budget); });
 }

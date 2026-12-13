@@ -45,6 +45,7 @@ CMakeLists.txt
        |  [4] ExtractBinary: llvm-objcopy --dump-section -> output.bin
        |  [5] Base64 encode -> output.b64.txt
        |  [6] VerifyPICMode: parse map file, verify PIC invariants
+       |  [7] VerifyLogging: parse map file, verify the image logs only if the build asks
        v
  output.bin  <-- THIS IS THE SHELLCODE
 ```
@@ -279,9 +280,31 @@ Found: .rodata, .got
 
 This turns subtle runtime crashes into loud build-time errors.
 
+## 10. Logging Verification
+
+`VerifyLogging.cmake` reads the same map file for the other property a deployed
+image must have: it logs nothing. `ENABLE_LOGGING` is off by default and a
+release build with it on is refused at configure time unless
+`-DALLOW_RELEASE_LOGGING=ON` says the build wants a logging image (debug build
+types and test images log, and are not refused). The Logger's text is inlined
+into instructions by pic-transform, so a strings scan of `output.bin` cannot
+tell either way -- but its code is still named in the map, in whichever spelling
+the output format uses:
+
+| Output | Spelling |
+|---|---|
+| section names (ELF, COFF) | `.text$_ZN6Logger5ErrorI...` |
+| COFF symbol table | `Logger7WarningITk5TCHARcJ...` |
+| demangled maps | `Logger::WritePrefixAndTimestamp` |
+
+The step is two-sided: a non-logging build must name no `Logger` symbol, and a
+logging build must name one. The second direction is what keeps the first
+honest -- a logging image that produced no hit would mean the patterns stopped
+matching, and a clean result would prove nothing.
+
 ---
 
-## 10. ExtractBinary: From ELF to Raw Shellcode
+## 11. ExtractBinary: From ELF to Raw Shellcode
 
 The compiler produces a full executable with headers and metadata. We only need
 the raw machine code. `ExtractBinary.cmake` runs `llvm-objcopy`:
@@ -301,7 +324,7 @@ transport, handling GNU/BSD `base64` flag incompatibilities.
 
 ---
 
-## 11. OSABI Patching
+## 12. OSABI Patching
 
 ELF byte 7 (`EI_OSABI`) identifies the target OS. LLD always writes 0
 (`ELFOSABI_NONE`), which works for Linux but not others:
@@ -321,7 +344,7 @@ One byte. Without it the kernel refuses to load the binary.
 
 ---
 
-## 12. macOS ARM64 Special Handling
+## 13. macOS ARM64 Special Handling
 
 The most complex platform configuration. Every workaround was discovered
 through painful debugging.

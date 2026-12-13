@@ -7,8 +7,11 @@ Cross-platform shellcode loader for position-independent code. Downloads pre-bui
 ## Usage
 
 ```bash
-# Auto-detect platform and arch, download latest preview build:
+# Auto-detect platform and arch, download the rolling `release` image (the deployed one: it logs nothing):
 python loader.py
+
+# The logging image instead (it prints every level to the console of the process that hosts it; hand debugging only):
+python loader.py --tag debug
 
 # Download a specific release:
 python loader.py --tag v1.0.0

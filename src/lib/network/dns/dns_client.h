@@ -32,6 +32,7 @@
  */
 
 #include "platform/platform.h"
+#include "lib/network/websocket/dial_plan.h"
 
 /**
  * @brief DNS resource record types used in queries
@@ -95,7 +96,7 @@ private:
 	 * @see RFC 1035 Section 4.1 — Message Format
 	 *      https://datatracker.ietf.org/doc/html/rfc1035#section-4.1
 	 */
-	[[nodiscard]] static Result<IPAddress, Error> ResolveOverHttp(Span<const CHAR> host, const IPAddress &dnsServerIp, Span<const CHAR> dnsServerName, DnsRecordType dnstype = DnsRecordType::AAAA);
+	[[nodiscard]] static Result<IPAddress, Error> ResolveOverHttp(Span<const CHAR> host, const IPAddress &dnsServerIp, Span<const CHAR> dnsServerName, DnsRecordType dnstype = DnsRecordType::AAAA, const DialBudget *budget = nullptr);
 
 	/**
 	 * @brief Tries multiple IP addresses for a single DoH provider until one succeeds
@@ -103,25 +104,40 @@ private:
 	 * @param ips Span of DoH server IP addresses to try in order
 	 * @param serverName TLS SNI hostname for the DoH server
 	 * @param dnstype Record type to query — A (IPv4) or AAAA (IPv6)
-	 * @return Ok(IPAddress) from the first successful server, or Err(Dns_ResolveFailed) if all fail
+	 * @param budget The dial's clock (optional): no server is tried once it has run out, and
+	 *        every connect and read is cut to what it leaves
+	 * @return Ok(IPAddress) from the first successful server, or Err(Dns_ResolveFailed) wrapping
+	 *         the last server's failure when all fail
 	 *
 	 * @details Iterates through the server IP array, calling ResolveOverHttp for each.
 	 * Returns immediately on the first successful resolution. This provides resilience
 	 * against individual server failures (e.g., Cloudflare 1.1.1.1 down, fallback to 1.0.0.1).
+	 * The failure of the last server tried is kept as the cause, so a log line that prints
+	 * the error says whether the server timed out, refused or answered badly.
 	 */
 	template <USIZE N>
-	[[nodiscard]] static Result<IPAddress, Error> ResolveWithFallback(Span<const CHAR> host, Span<const IPAddress, N> ips, Span<const CHAR> serverName, DnsRecordType dnstype)
+	[[nodiscard]] static Result<IPAddress, Error> ResolveWithFallback(Span<const CHAR> host, Span<const IPAddress, N> ips, Span<const CHAR> serverName, DnsRecordType dnstype, const DialBudget *budget = nullptr)
 	{
+		Result<IPAddress, Error> last = Result<IPAddress, Error>::Err(Error::Dns_ResolveFailed);
 		for (USIZE i = 0; i < N; i++)
 		{
-			auto result = ResolveOverHttp(host, ips[i], serverName, dnstype);
-			if (result)
-				return result;
+			if (budget && budget->Expired())
+				break;
+			last = ResolveOverHttp(host, ips[i], serverName, dnstype, budget);
+			if (last)
+				return last;
 		}
-		return Result<IPAddress, Error>::Err(Error::Dns_ResolveFailed);
+		return Result<IPAddress, Error>::Err(last, Error::Dns_ResolveFailed);
 	}
 
 public:
+	/// The resolver servers, as integers whose bytes in memory are the address octets in
+	/// order (the layout SocketAddressHelper writes to the wire): 0x0100007F is 127.0.0.1
+	static constexpr UINT32 CloudflarePrimary = 0x01010101;   // 1.1.1.1
+	static constexpr UINT32 CloudflareSecondary = 0x01000001; // 1.0.0.1
+	static constexpr UINT32 GooglePrimary = 0x08080808;       // 8.8.8.8
+	static constexpr UINT32 GoogleSecondary = 0x04040808;     // 8.8.4.4
+
 	/**
 	 * @brief Resolves a hostname to an IP address using DoH with automatic provider and protocol fallback
 	 * @param host Hostname to resolve (e.g., "example.com")
@@ -142,8 +158,11 @@ public:
 	 *
 	 * If the requested type is AAAA and all attempts fail, automatically retries with A (IPv4)
 	 * through both providers. This handles environments without IPv6 connectivity.
+	 *
+	 * @param budget The dial's clock (optional): no further server is tried once it has run
+	 *        out, and every connect and read is cut to what it leaves
 	 */
-	[[nodiscard]] static Result<IPAddress, Error> Resolve(Span<const CHAR> host, DnsRecordType dnstype = DnsRecordType::AAAA);
+	[[nodiscard]] static Result<IPAddress, Error> Resolve(Span<const CHAR> host, DnsRecordType dnstype = DnsRecordType::AAAA, const DialBudget *budget = nullptr);
 
 	/**
 	 * @brief Resolves a hostname via Cloudflare DNS-over-HTTPS (1.1.1.1 / 1.0.0.1)
@@ -156,7 +175,7 @@ public:
 	 *
 	 * @see https://developers.cloudflare.com/1.1.1.1/encryption/dns-over-https/
 	 */
-	[[nodiscard]] static Result<IPAddress, Error> CloudflareResolve(Span<const CHAR> host, DnsRecordType dnstype = DnsRecordType::AAAA);
+	[[nodiscard]] static Result<IPAddress, Error> CloudflareResolve(Span<const CHAR> host, DnsRecordType dnstype = DnsRecordType::AAAA, const DialBudget *budget = nullptr);
 
 	/**
 	 * @brief Resolves a hostname via Google DNS-over-HTTPS (8.8.8.8 / 8.8.4.4)
@@ -169,5 +188,5 @@ public:
 	 *
 	 * @see https://developers.google.com/speed/public-dns/docs/doh
 	 */
-	[[nodiscard]] static Result<IPAddress, Error> GoogleResolve(Span<const CHAR> host, DnsRecordType dnstype = DnsRecordType::AAAA);
+	[[nodiscard]] static Result<IPAddress, Error> GoogleResolve(Span<const CHAR> host, DnsRecordType dnstype = DnsRecordType::AAAA, const DialBudget *budget = nullptr);
 };

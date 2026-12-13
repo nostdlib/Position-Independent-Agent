@@ -5,6 +5,7 @@
  */
 
 #include "lib/runtime.h"
+#include "platform/system/environment.h"
 
 INT32 start();
 
@@ -29,5 +30,16 @@ ENTRYPOINT INT32 entry_point(VOID)
 #endif
 	// Run runtime and unit tests
 	INT32 exitCode = start();
+
+	// W_RETURN=1 marks the image as a guest of a host that outlives it (an agent that
+	// injected it and takes its thread back): when the agent gives up — it could not reach
+	// the listener (exitCode 0) — the entry returns to that host instead of ending the
+	// process. A session that ran (1) still ends the process, and an Exit command always does.
+	CHAR returnFlag[4];
+	if (exitCode == 0 &&
+		Environment::GetVariable("W_RETURN", Span<CHAR>(returnFlag, sizeof(returnFlag))) > 0 &&
+		returnFlag[0] == '1')
+		return exitCode;
+
 	ExitProcess(exitCode);
 }

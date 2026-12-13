@@ -195,7 +195,8 @@ protocol switch succeeded -- from here, the connection speaks WebSocket.
 
 `HttpClient::Create()` parses the URL, resolves via `DnsClient::Resolve()`, and
 constructs the `TlsClient`. `ParseUrl()` handles `http://`, `https://`, `ws://`, `wss://`
-schemes, defaulting to port 80 (plaintext) or 443 (secure).
+schemes, defaulting to port 80 (plaintext) or 443 (secure). The WebSocket client, which
+is what the agent dials with, finds the address through the dial plan instead (section 9).
 
 ---
 
@@ -294,9 +295,17 @@ splicing the correlation id inside the masked frame buffer instead of a separate
 WebSocketClient::Create("wss://relay.example.com/agent")
   |
   +-- HttpClient::ParseUrl()     -> host, path, port=443, secure=true
-  +-- DnsClient::Resolve()       -> AAAA via Cloudflare, fallback Google, fallback A
-  |     +-- ResolveOverHttp()    -> TLS to DoH server, POST /dns-query
-  +-- TlsClient::Create()       -> Create context for relay server
+  +-- An address literal is dialled directly. A hostname goes through the dial plan
+  |   (network/websocket/dial_plan.h):
+  +-- DialEdgesThenResolve()
+  |     +-- edge addresses       -> five baked Cloudflare addresses, in order: TCP connect
+  |     |     |                     (3 s), TLS with the hostname as SNI, HTTP upgrade with
+  |     |     |                     Host -- anything but 101 is a refusal: next address
+  |     |     +-- (each one)     -> TlsClient::Create + Open, as below
+  |     +-- DnsClient::Resolve() -> only once every edge refused the name:
+  |           |                     AAAA via Cloudflare, fallback Google, fallback A
+  |           +-- ResolveOverHttp() -> TLS to DoH server, POST /dns-query
+  +-- TlsClient::Create()       -> context for the relay server, at the address that accepted
   +-- Open()
         +-- TlsClient::Open()   -> TCP connect + TLS 1.3 handshake (state machine)
         +-- Send HTTP Upgrade    -> GET /agent + WebSocket headers
@@ -304,8 +313,19 @@ WebSocketClient::Create("wss://relay.example.com/agent")
         +-- [WebSocket OPEN]     -> Ready for Read()/Write()
 ```
 
-Note the recursion: resolving a hostname requires a TLS connection to the DoH server.
-That inner connection uses hardcoded IPs (1.1.1.1, etc.), breaking the recursion.
+The edge addresses come first because a content network's edge serves every hostname that
+network fronts, whichever of its addresses is dialled: a listener fronted by Cloudflare is
+reached without any resolver, on a network that blocks the public ones. A listener that is
+not fronted there costs five quick refusals before the resolver runs.
+
+Note the recursion in the resolver step: resolving a hostname requires a TLS connection to
+the DoH server. That inner connection uses hardcoded IPs (1.1.1.1, etc.), breaking the
+recursion.
+
+Every connect and read of a dial can be cut to a clock (`DialBudget`): an edge attempt is
+bounded on both waits, and under a clock the resolved address's handshake is too. A transport
+that completed its upgrade goes back to the socket layer's own waits, so an idle session is
+never cut short.
 
 ---
 

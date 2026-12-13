@@ -84,8 +84,8 @@ The agent doesn't connect directly to the operator's machine. It talks to a rela
 This is standard C2 (command-and-control) architecture. The operator's real IP stays hidden behind the CDN. From a network perspective, the agent's traffic looks like normal HTTPS to a Cloudflare domain — indistinguishable from legitimate web traffic.
 
 The connection chain from the agent's perspective:
-1. DNS-over-HTTPS resolves the relay hostname
-2. TCP socket connects to the resolved IP on port 443
+1. The listener's address: an address literal is dialled directly; a hostname is tried on five baked Cloudflare edge addresses first (the request names the host, so any edge serves it), and resolved over DNS-over-HTTPS only when every edge refused
+2. TCP socket connects to that address on port 443
 3. TLS 1.3 handshake establishes encryption
 4. HTTP/1.1 request with `Upgrade: websocket`
 5. WebSocket binary frames carry commands and responses

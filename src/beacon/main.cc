@@ -167,6 +167,12 @@ INT32 start()
     Span<const CHAR> urlSpan(urlBuffer, urlLen);
 
     Context context;
+    // What this process remembers about the listener between dials, and the clock of the
+    // current one: every connect, read and pause of the dial is cut to what it leaves
+    DialMemory dialMemory;
+    DialBudget budget = DialBudget::ForMilliseconds(DialBudgetMs);
+    BOOL gaveUp = false;
+    [[maybe_unused]] UINT32 failedLadders = 0;
     [[maybe_unused]] UINT32 connectionAttempt = 0;
 
     CommandHandler commandHandlers[CommandType::CommandTypeCount] = {nullptr};
@@ -221,11 +227,32 @@ INT32 start()
             return 0;
         }
 
-        auto createResult = WebSocketClient::Create(urlSpan, Span<const CHAR>(identityHeaders, identityHeadersLen));
+        auto createResult = WebSocketClient::Create(urlSpan, Span<const CHAR>(identityHeaders, identityHeadersLen), &dialMemory, &budget);
         if (!createResult)
         {
-            LOG_ERROR("Connection attempt #%u failed: unable to open WebSocket to %s", connectionAttempt, (PCCHAR)urlBuffer);
-            return 0;
+            LOG_ERROR("Connection attempt #%u failed: unable to open WebSocket to %s (error: %e)", connectionAttempt, (PCCHAR)urlBuffer, createResult.Error());
+
+            // The dial's clock ran out: nothing reached the listener in time
+            if (budget.Expired())
+            {
+                LOG_ERROR("Giving up: the listener was not reached within the dial's time budget");
+                gaveUp = true;
+                break;
+            }
+
+            // Otherwise the ladder runs again after a pause that grows with each failure
+            failedLadders++;
+            UINT32 pause = budget.Bound(DialPauseMs * (failedLadders < 3 ? failedLadders : 3), DialPauseMs);
+            LOG_DEBUG("Next attempt in %u ms", pause);
+            Socket::Sleep(pause);
+
+            if (budget.Expired())
+            {
+                LOG_ERROR("Giving up: the listener was not reached within the dial's time budget");
+                gaveUp = true;
+                break;
+            }
+            continue;
         }
         
         WebSocketClient &wsClient = createResult.Value();
@@ -321,6 +348,12 @@ INT32 start()
         // stays open into the reconnect (a removable volume could not eject).
         context.listingCursors.CloseAll();
         LOG_WARNING("WebSocket session ended after %u messages, will attempt reconnection", messageCount);
+
+        // The next dial starts with its own clock
+        budget = DialBudget::ForMilliseconds(DialBudgetMs);
+        failedLadders = 0;
     }
-    return 1;
+
+    // 0 = the listener could not be reached; 1 = a session ran and ended
+    return gaveUp ? 0 : 1;
 }

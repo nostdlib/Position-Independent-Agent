@@ -1,6 +1,7 @@
 #include "lib/network/dns/dns_client.h"
 #include "core/binary/binary_reader.h"
 #include "lib/network/http/http_client.h"
+#include "lib/network/websocket/dial_plan.h"
 #include "platform/console/logger.h"
 #include "core/memory/memory.h"
 #include "core/string/string.h"
@@ -560,7 +561,7 @@ static_assert(sizeof(DNS_REQUEST_QUESTION) == 4, "DNS question must be 4 bytes (
  * @see RFC 8484 Section 4.2 — HTTP Response (Content-Type: application/dns-message)
  *      https://datatracker.ietf.org/doc/html/rfc8484#section-4.2
  */
-Result<IPAddress, Error> DnsClient::ResolveOverHttp(Span<const CHAR> host, const IPAddress &dnsServerIp, Span<const CHAR> dnsServerName, DnsRecordType dnstype)
+Result<IPAddress, Error> DnsClient::ResolveOverHttp(Span<const CHAR> host, const IPAddress &dnsServerIp, Span<const CHAR> dnsServerName, DnsRecordType dnstype, const DialBudget *budget)
 {
 	// Short-circuit for "localhost" names — never forwarded upstream, for any record
 	// type (RFC 6761 Section 6.3: the special names are "localhost." itself and anything
@@ -589,7 +590,19 @@ Result<IPAddress, Error> DnsClient::ResolveOverHttp(Span<const CHAR> host, const
 		return Result<IPAddress, Error>::Ok(IPAddress::LocalHost(dnstype == DnsRecordType::AAAA));
 	}
 
-	auto tlsResult = TlsClient::Create(dnsServerName.Data(), dnsServerIp, 443);
+	// Under a clock no time is spent on a server once the dial has run out, and the
+	// transport's waits are cut to what the clock leaves; without one they are its own
+	if (budget && budget->Expired())
+		return Result<IPAddress, Error>::Err(Error::Dns_ConnectFailed);
+
+	DialTimeouts timeouts;
+	if (budget)
+	{
+		timeouts.ConnectMs = budget->Bound(0, DnsConnectMs);
+		timeouts.ReadMs = budget->Bound(0, DnsReadMs);
+	}
+
+	auto tlsResult = TlsClient::Create(dnsServerName.Data(), dnsServerIp, 443, true, timeouts.ConnectMs, timeouts.ReadMs);
 	if (!tlsResult)
 	{
 		LOG_WARNING("Failed to create TLS client for DNS server");
@@ -600,7 +613,7 @@ Result<IPAddress, Error> DnsClient::ResolveOverHttp(Span<const CHAR> host, const
 	auto openResult = tlsClient.Open();
 	if (!openResult)
 	{
-		LOG_WARNING("Failed to connect to DNS server");
+		LOG_WARNING("Failed to connect to DNS server (error: %e)", openResult.Error());
 		return Result<IPAddress, Error>::Err(openResult, Error::Dns_ConnectFailed);
 	}
 
@@ -693,11 +706,11 @@ Result<IPAddress, Error> DnsClient::ResolveOverHttp(Span<const CHAR> host, const
  *
  * @see https://developers.cloudflare.com/1.1.1.1/encryption/dns-over-https/
  */
-Result<IPAddress, Error> DnsClient::CloudflareResolve(Span<const CHAR> host, DnsRecordType dnstype)
+Result<IPAddress, Error> DnsClient::CloudflareResolve(Span<const CHAR> host, DnsRecordType dnstype, const DialBudget *budget)
 {
 	const CHAR serverName[] = "one.one.one.one";
-	const IPAddress ips[] = {IPAddress::FromIPv4(0x01010101), IPAddress::FromIPv4(0x01000001)};
-	return ResolveWithFallback(host, Span(ips), Span<const CHAR>(serverName, sizeof(serverName) - 1), dnstype);
+	const IPAddress ips[] = {IPAddress::FromIPv4(CloudflarePrimary), IPAddress::FromIPv4(CloudflareSecondary)};
+	return ResolveWithFallback(host, Span(ips), Span<const CHAR>(serverName, sizeof(serverName) - 1), dnstype, budget);
 }
 
 /**
@@ -714,11 +727,11 @@ Result<IPAddress, Error> DnsClient::CloudflareResolve(Span<const CHAR> host, Dns
  *
  * @see https://developers.google.com/speed/public-dns/docs/doh
  */
-Result<IPAddress, Error> DnsClient::GoogleResolve(Span<const CHAR> host, DnsRecordType dnstype)
+Result<IPAddress, Error> DnsClient::GoogleResolve(Span<const CHAR> host, DnsRecordType dnstype, const DialBudget *budget)
 {
 	const CHAR serverName[] = "dns.google";
-	const IPAddress ips[] = {IPAddress::FromIPv4(0x08080808), IPAddress::FromIPv4(0x08080404)};
-	return ResolveWithFallback(host, Span(ips), Span<const CHAR>(serverName, sizeof(serverName) - 1), dnstype);
+	const IPAddress ips[] = {IPAddress::FromIPv4(GooglePrimary), IPAddress::FromIPv4(GoogleSecondary)};
+	return ResolveWithFallback(host, Span(ips), Span<const CHAR>(serverName, sizeof(serverName) - 1), dnstype, budget);
 }
 
 /**
@@ -737,7 +750,7 @@ Result<IPAddress, Error> DnsClient::GoogleResolve(Span<const CHAR> host, DnsReco
  * The AAAA→A fallback handles environments without IPv6 connectivity or hosts
  * that only have A records.
  */
-Result<IPAddress, Error> DnsClient::Resolve(Span<const CHAR> host, DnsRecordType dnstype)
+Result<IPAddress, Error> DnsClient::Resolve(Span<const CHAR> host, DnsRecordType dnstype, const DialBudget *budget)
 {
 	LOG_DEBUG("Resolve(host: %s) called", host.Data());
 
@@ -758,16 +771,16 @@ Result<IPAddress, Error> DnsClient::Resolve(Span<const CHAR> host, DnsRecordType
 		return literalResult;
 	}
 
-	auto result = CloudflareResolve(host, dnstype);
+	auto result = CloudflareResolve(host, dnstype, budget);
 	if (!result)
-		result = GoogleResolve(host, dnstype);
+		result = GoogleResolve(host, dnstype, budget);
 
-	if (!result && dnstype == DnsRecordType::AAAA)
+	if (!result && dnstype == DnsRecordType::AAAA && !(budget && budget->Expired()))
 	{
 		LOG_DEBUG("IPv6 resolution failed, falling back to IPv4 (A) for %s", host.Data());
-		result = CloudflareResolve(host, DnsRecordType::A);
+		result = CloudflareResolve(host, DnsRecordType::A, budget);
 		if (!result)
-			result = GoogleResolve(host, DnsRecordType::A);
+			result = GoogleResolve(host, DnsRecordType::A, budget);
 	}
 
 	return result;

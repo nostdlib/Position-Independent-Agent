@@ -743,6 +743,76 @@ jobs:
           done
 
   # ═════════════════════════════════════════════════════════════════════════
+  # Gate — a release build refuses logging
+  # ═════════════════════════════════════════════════════════════════════════
+  # The refusal in cmake/Options.cmake is the first of the two layers that keep logging out
+  # of a deployed image (the map-file check after the link is the other, and the rolling
+  # job exercises both of its directions). This job proves the refusal still fires — and
+  # fails for the right reason, not because the toolchain is missing: LLVM is installed
+  # first and the refusal's own message is looked for.
+  no-logging-in-release:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Cache LLVM
+        id: cache-llvm
+        uses: actions/cache@v6
+        with:
+          path: /opt/llvm
+          key: llvm-${{ env.LLVM_VERSION }}-linux-x64
+
+      - name: Install Ninja
+        run: sudo apt-get install -y ninja-build
+
+      - name: Install LLVM
+        if: steps.cache-llvm.outputs.cache-hit != 'true'
+        run: |
+          ver="${{ env.LLVM_VERSION }}"
+          tarball="LLVM-${ver}-Linux-X64.tar.xz"
+          url="https://github.com/llvm/llvm-project/releases/download/llvmorg-${ver}/${tarball}"
+          curl -fSL "$url" -o "$tarball"
+          sudo mkdir -p /opt/llvm
+          sudo tar -xf "$tarball" --strip-components=1 -C /opt/llvm
+          rm "$tarball"
+
+      - name: Add LLVM to PATH
+        run: echo "/opt/llvm/bin" >> "$GITHUB_PATH"
+
+      - name: A release build with ENABLE_LOGGING=ON is refused
+        run: |
+          set +e
+          cmake --preset linux-x86_64-release -DOPTIMIZATION_LEVEL=Oz -DENABLE_LOGGING=ON > refusal.log 2>&1
+          status=$?
+          set -e
+          if [ $status -eq 0 ]; then
+            echo "A release build accepted -DENABLE_LOGGING=ON: the refusal in cmake/Options.cmake does not fire."
+            tail -15 refusal.log
+            exit 1
+          fi
+          if ! grep -q "A release build carries no logging" refusal.log; then
+            echo "The configure failed, but not with the refusal:"
+            tail -20 refusal.log
+            exit 1
+          fi
+          echo "Refused as it must be:"
+          grep -A1 "A release build carries no logging" refusal.log | head -2
+
+      - name: The escape hatch admits a logging image, a test image needs none
+        run: |
+          cmake --fresh --preset linux-x86_64-release -DOPTIMIZATION_LEVEL=Oz -DENABLE_LOGGING=ON -DENABLE_DEBUG_LOGGING=ON -DALLOW_RELEASE_LOGGING=ON > allow.log 2>&1
+          grep -E "Logging \.+ ON" allow.log
+          grep -E "Debug logging \.+ ON" allow.log
+
+          cmake --fresh --preset test-linux-x86_64-release -DOPTIMIZATION_LEVEL=Oz > test.log 2>&1
+          grep -E "Logging \.+ ON" test.log
+
+          # A plain release build logs nothing and says so
+          cmake --fresh --preset linux-x86_64-release -DOPTIMIZATION_LEVEL=Oz > plain.log 2>&1
+          grep -E "Logging \.+ OFF" plain.log
+
+  # ═════════════════════════════════════════════════════════════════════════
   # Gate — single required check for branch protection
   # ═════════════════════════════════════════════════════════════════════════
 
@@ -750,6 +820,7 @@ jobs:
     if: always()
     needs:
       - build
+      - no-logging-in-release
       - test-linux-x86_64
       - test-linux-aarch64
       - test-linux-i386
@@ -780,6 +851,7 @@ jobs:
           echo "Build: ${{ needs.build.result }}"
           results=(
             "${{ needs.build.result }}"
+            "${{ needs.no-logging-in-release.result }}"
             "${{ needs.test-linux-x86_64.result }}"
             "${{ needs.test-linux-aarch64.result }}"
             "${{ needs.test-linux-i386.result }}"
@@ -1223,9 +1295,16 @@ jobs:
           git push origin build-sizes --force
 
   # ═════════════════════════════════════════════════════════════════════════
-  # Preview Release — build beacon binaries and publish rolling pre-release
+  # Rolling Releases — build every beacon image in both flavors
   # ═════════════════════════════════════════════════════════════════════════
-  preview-build:
+  # Two rolling pre-releases are published from main, the URLs the C2's Agents table
+  # fetches. The asset names are the same in both — the tag is the flavor:
+  #   'release' → the deployed image: no logging code, nothing written to any console
+  #   'debug'   → the logging image (every level), for hand debugging only: it prints
+  #               to whatever console its host process has
+  # Each job builds the release flavor first, sets its artifacts aside, then builds the
+  # debug flavor in the same directory (a fresh configure drops the first build's cache).
+  rolling-build:
     if: github.ref == 'refs/heads/main'
     needs: [all-tests]
     runs-on: ubuntu-24.04
@@ -1302,43 +1381,73 @@ jobs:
       - name: Add LLVM to PATH
         run: echo "/opt/llvm/bin" >> "$GITHUB_PATH"
 
-      - name: Build with -Oz
+      - name: Build with -Oz — release flavor (no logging)
         run: |
           BUILD_NUMBER=$(git rev-list --count HEAD)
           COMMIT_HASH=$(git rev-parse --short=8 HEAD)
           cmake --preset ${{ matrix.platform }}-${{ matrix.arch }}-release -DOPTIMIZATION_LEVEL=Oz -DBUILD_NUMBER=${BUILD_NUMBER} -DCOMMIT_HASH=${COMMIT_HASH} ${{ matrix.cmake_extra }}
           cmake --build --preset ${{ matrix.platform }}-${{ matrix.arch }}-release
 
-      - name: Rename artifacts
+      - name: Set the release-flavor artifacts aside
         run: |
+          dir="build/release/${{ matrix.platform }}/${{ matrix.arch }}"
           ext="${{ matrix.ext }}"
           variant="${{ matrix.variant }}"
           name="${{ matrix.platform }}-${{ matrix.arch }}${variant:+-$variant}"
-          mkdir -p artifacts
+          mkdir -p artifacts/release
 
-          # Find and rename the main executable
-          if [ -z "$ext" ]; then
-            main_file=$(find build -name "output" -type f | head -n 1)
-            [ -n "$main_file" ] && cp "$main_file" "artifacts/$name"
+          # The raw shellcode (what an injector loads) and the standalone executable
+          [ -f "$dir/output.bin" ] && cp "$dir/output.bin" "artifacts/release/$name.bin"
+          if [ -n "$ext" ]; then
+            [ -f "$dir/output.$ext" ] && cp "$dir/output.$ext" "artifacts/release/$name.$ext"
           else
-            main_file=$(find build -name "output.${ext}" -type f | head -n 1)
-            [ -n "$main_file" ] && cp "$main_file" "artifacts/$name.$ext"
+            [ -f "$dir/output" ] && cp "$dir/output" "artifacts/release/$name"
           fi
+          ls -l artifacts/release
 
-          # Find and rename the .bin (raw shellcode)
-          bin_file=$(find build -name "output.bin" -type f | head -n 1)
-          [ -n "$bin_file" ] && cp "$bin_file" "artifacts/$name.bin"
+      - name: Build with -Oz — debug flavor (logging, hand debugging only)
+        run: |
+          BUILD_NUMBER=$(git rev-list --count HEAD)
+          COMMIT_HASH=$(git rev-parse --short=8 HEAD)
+          cmake --fresh --preset ${{ matrix.platform }}-${{ matrix.arch }}-release -DOPTIMIZATION_LEVEL=Oz -DBUILD_NUMBER=${BUILD_NUMBER} -DCOMMIT_HASH=${COMMIT_HASH} -DENABLE_LOGGING=ON -DENABLE_DEBUG_LOGGING=ON -DALLOW_RELEASE_LOGGING=ON ${{ matrix.cmake_extra }}
+          cmake --build --preset ${{ matrix.platform }}-${{ matrix.arch }}-release
 
-      - name: Upload artifacts
+      - name: Set the debug-flavor artifacts aside
+        run: |
+          dir="build/release/${{ matrix.platform }}/${{ matrix.arch }}"
+          ext="${{ matrix.ext }}"
+          variant="${{ matrix.variant }}"
+          name="${{ matrix.platform }}-${{ matrix.arch }}${variant:+-$variant}"
+          mkdir -p artifacts/debug
+
+          [ -f "$dir/output.bin" ] && cp "$dir/output.bin" "artifacts/debug/$name.bin"
+          if [ -n "$ext" ]; then
+            [ -f "$dir/output.$ext" ] && cp "$dir/output.$ext" "artifacts/debug/$name.$ext"
+          else
+            [ -f "$dir/output" ] && cp "$dir/output" "artifacts/debug/$name"
+          fi
+          ls -l artifacts/debug
+
+      - name: Upload release flavor
         uses: actions/upload-artifact@v7
         with:
-          name: preview-${{ matrix.platform }}-${{ matrix.arch }}${{ matrix.variant && format('-{0}', matrix.variant) || '' }}
+          name: release-${{ matrix.platform }}-${{ matrix.arch }}${{ matrix.variant && format('-{0}', matrix.variant) || '' }}
           retention-days: 1
-          path: artifacts/
+          path: artifacts/release
 
-  preview-release:
+      - name: Upload debug flavor
+        uses: actions/upload-artifact@v7
+        with:
+          name: debug-${{ matrix.platform }}-${{ matrix.arch }}${{ matrix.variant && format('-{0}', matrix.variant) || '' }}
+          retention-days: 1
+          path: artifacts/debug
+
+  # ═════════════════════════════════════════════════════════════════════════
+  # Rolling Releases — publish both flavors, retire the preview tag
+  # ═════════════════════════════════════════════════════════════════════════
+  rolling-release:
     if: github.ref == 'refs/heads/main'
-    needs: [preview-build]
+    needs: [rolling-build]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -1346,40 +1455,109 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
 
-      - name: Download all artifacts
+      - name: Download the release-flavor artifacts
         uses: actions/download-artifact@v8
         with:
           path: artifacts
-          pattern: preview-*
+          pattern: release-*
+
+      - name: Download the debug-flavor artifacts
+        uses: actions/download-artifact@v8
+        with:
+          path: artifacts
+          pattern: debug-*
 
       - name: Collect release files
         run: |
-          mkdir -p release-files
-          find artifacts -type f -exec cp {} release-files/ \;
+          mkdir -p release-files debug-files
+          find artifacts -type f -path '*/release-*/*' -exec cp {} release-files/ \;
+          find artifacts -type f -path '*/debug-*/*' -exec cp {} debug-files/ \;
           echo "Release files:"
           ls -lh release-files/
+          echo "Debug files:"
+          ls -lh debug-files/
 
-      - name: Create or update preview release
+      # A logging image writes its lines to the console of whatever process hosts it, with
+      # an ANSI colour prefix; the loader's own lines carry none. The Linux loader maps the
+      # image into its own process, so those lines land on this step's output. Run with no
+      # W_URL: the image starts, finds no listener and returns at once. The debug image must
+      # log — that is what makes the release image's silence mean something.
+      - name: The release image logs nothing, the debug image logs
+        run: |
+          rel_bin=$(find artifacts -type f -path '*/release-linux-x86_64/*' -name '*.bin' | head -n 1)
+          dbg_bin=$(find artifacts -type f -path '*/debug-linux-x86_64/*' -name '*.bin' | head -n 1)
+          if [ -z "$rel_bin" ] || [ -z "$dbg_bin" ]; then echo "linux x86_64 image missing"; ls -R artifacts | head -40; exit 1; fi
+          esc=$'\x1b'
+
+          rel_out=$(python3 loaders/python/loader.py --arch x86_64 "$rel_bin" 2>&1) || { echo "the loader failed on the release image:"; printf '%s\n' "$rel_out" | tail -5; exit 1; }
+          if printf '%s' "$rel_out" | grep -q "$esc"; then
+            echo "The release image logged:"
+            printf '%s\n' "$rel_out" | grep "$esc"
+            exit 1
+          fi
+
+          dbg_out=$(python3 loaders/python/loader.py --arch x86_64 "$dbg_bin" 2>&1) || true
+          if ! printf '%s' "$dbg_out" | grep -q "$esc"; then
+            echo "The debug image logged nothing, so the silence above proves nothing:"
+            printf '%s\n' "$dbg_out" | tail -5
+            exit 1
+          fi
+          echo "Release image: silent. Debug image: $(printf '%s' "$dbg_out" | grep -c "$esc") log line(s)."
+
+      - name: Remove the retired preview release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          TAG="preview"
-          TITLE="Preview (${GITHUB_SHA::7})"
-          BODY="Automated preview release from \`main\` branch.
+          # A no-op once it is gone
+          gh release delete preview --yes --cleanup-tag 2>/dev/null || echo "no preview release to remove"
+
+      - name: Create or update the debug release (the logging image)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: debug
+        run: |
+          BODY="Automated rolling \`debug\` pre-release from \`main\` branch — the logging image.
+
+          **Commit:** [\`${GITHUB_SHA::7}\`](https://github.com/${{ github.repository }}/commit/${GITHUB_SHA})
+          **Date:** $(date -u '+%Y-%m-%d %H:%M UTC')
+
+          > This flavor logs at every level and prints to whatever console its host process
+          > has. It is for hand debugging only; for a deployed agent use the \`release\` tag.
+          > Same asset names as \`release\` — the tag is the flavor.
+          > For stable releases, see tagged versions (\`v*\`)."
+
+          # Delete existing release and tag if they exist
+          gh release delete "$TAG" --yes --cleanup-tag 2>/dev/null || true
+
+          gh release create "$TAG" \
+            --title "Debug (${GITHUB_SHA::7})" \
+            --notes "$BODY" \
+            --prerelease \
+            --target "$GITHUB_SHA" \
+            debug-files/*
+
+      # Published AFTER the debug release: the releases list answers newest first, and the
+      # pickers that take its first entry must land on the deployed flavor.
+      - name: Create or update the release (the deployed image)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: release
+        run: |
+          BODY="Automated rolling pre-release from \`main\` branch — the deployed image.
 
           **Commit:** [\`${GITHUB_SHA::7}\`](https://github.com/${{ github.repository }}/commit/${GITHUB_SHA})
           **Date:** $(date -u '+%Y-%m-%d %H:%M UTC')
 
           > This is a rolling pre-release that updates on every merge to \`main\`.
+          > It carries no logging: nothing is written to any console.
+          > The logging image for hand debugging is the \`debug\` tag (same asset names).
           > For stable releases, see tagged versions (\`v*\`)."
 
-          # Delete existing preview release and tag if they exist
-          gh release delete "$TAG" --yes 2>/dev/null || true
-          git push origin ":refs/tags/$TAG" 2>/dev/null || true
+          # Delete existing release and tag if they exist
+          gh release delete "$TAG" --yes --cleanup-tag 2>/dev/null || true
 
-          # Create fresh pre-release
           gh release create "$TAG" \
-            --title "$TITLE" \
+            --title "Release (${GITHUB_SHA::7})" \
             --notes "$BODY" \
             --prerelease \
             --target "$GITHUB_SHA" \

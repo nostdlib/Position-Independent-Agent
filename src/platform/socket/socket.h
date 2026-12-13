@@ -474,22 +474,22 @@ public:
 	 * as defined in RFC 9293 Section 3.5, transitioning from CLOSED to
 	 * ESTABLISHED state.
 	 *
-	 * The connection attempt uses a 5-second timeout. If the handshake does
-	 * not complete within this window, the operation fails.
+	 * The connection attempt waits at most @p timeoutMs for the handshake; 0 selects the
+	 * platform's 5-second default. If the handshake does not complete within this window,
+	 * the operation fails.
 	 *
 	 * Platform behavior:
 	 * - **Windows:** Binds to a wildcard local address via IOCTL_AFD_BIND,
-	 *   then connects via IOCTL_AFD_CONNECT with a 5-second timeout using
-	 *   ZwWaitForSingleObject
+	 *   then connects via IOCTL_AFD_CONNECT and waits with ZwWaitForSingleObject
 	 * - **Linux:** Sets O_NONBLOCK via fcntl(F_SETFL), calls connect(2),
-	 *   waits for POLLOUT via ppoll(2) with 5-second timeout, checks
-	 *   SO_ERROR, then restores blocking mode
+	 *   waits for POLLOUT via ppoll(2), checks SO_ERROR, then restores blocking mode
 	 * - **macOS:** Sets O_NONBLOCK via fcntl(F_SETFL), calls connect(2),
-	 *   waits for POLLOUT via poll(2) with 5-second timeout, checks
-	 *   SO_ERROR, then restores blocking mode
+	 *   waits for POLLOUT via poll(2), checks SO_ERROR, then restores blocking mode
 	 * - **UEFI:** Configures TCP4/TCP6 with remote address and port,
-	 *   issues Connect() and polls for completion with 5-second timeout
+	 *   issues Connect() and polls for completion
 	 *
+	 * @param timeoutMs Connect wait in milliseconds (0 = the platform default, 5000;
+	 *        rounded up to whole seconds where the platform waits in seconds)
 	 * @return Result<void, Error> — Ok on successful connection,
 	 *         Err(Socket_OpenFailed_Connect) on handshake failure or timeout,
 	 *         Err(Socket_OpenFailed_EventCreate) if event creation fails (Windows/UEFI)
@@ -497,7 +497,7 @@ public:
 	 * @see RFC 9293 Section 3.5 — Establishing a Connection
 	 *      https://datatracker.ietf.org/doc/html/rfc9293#section-3.5
 	 */
-	[[nodiscard]] Result<VOID, Error> Open();
+	[[nodiscard]] Result<VOID, Error> Open(UINT32 timeoutMs = 0);
 
 	/**
 	 * @brief Closes the socket and releases all associated resources
@@ -534,23 +534,34 @@ public:
 	 * per RFC 9293 Section 3.6).
 	 *
 	 * Platform behavior:
-	 * - **Windows:** Issues IOCTL_AFD_RECV via ZwDeviceIoControlFile with
-	 *   a 5-minute timeout
-	 * - **Linux:** Calls recvfrom(2) syscall (or recv via socketcall on i386)
-	 * - **macOS:** Calls recvfrom(2) syscall
-	 * - **UEFI:** Issues TCP4/TCP6 Receive() and polls for completion with
-	 *   a 60-second timeout
+	 * - **Windows:** Issues IOCTL_AFD_RECV via ZwDeviceIoControlFile and waits on the
+	 *   completion event
+	 * - **Linux/macOS/FreeBSD/Solaris:** polls for readability when a timeout is given,
+	 *   then calls recvfrom(2) (recv via socketcall on i386); with no timeout the receive
+	 *   blocks as before
+	 * - **UEFI:** Issues TCP4/TCP6 Receive() and polls for completion
 	 *
 	 * @param buffer Output buffer to receive data into
+	 * @param timeoutMs Read wait in milliseconds. 0 selects the platform default
+	 *        (5 minutes on Windows, 60 seconds on UEFI, no limit on POSIX).
 	 * @return Result<SSIZE, Error> — Ok with bytes read (0 = connection closed by peer),
 	 *         Err(Socket_ReadFailed_Recv) on receive failure,
-	 *         Err(Socket_ReadFailed_Timeout) on timeout (Windows only),
+	 *         Err(Socket_ReadFailed_Timeout) on timeout,
 	 *         Err(Socket_ReadFailed_EventCreate) if event creation fails (Windows/UEFI)
 	 *
 	 * @see RFC 9293 Section 3.8 — Data Communication
 	 *      https://datatracker.ietf.org/doc/html/rfc9293#section-3.8
 	 */
-	[[nodiscard]] Result<SSIZE, Error> Read(Span<CHAR> buffer);
+	[[nodiscard]] Result<SSIZE, Error> Read(Span<CHAR> buffer, UINT32 timeoutMs = 0);
+
+	/**
+	 * @brief Blocks the calling thread for at least the given time
+	 * @details Built on the wait primitive the platform's socket layer already uses: a
+	 * timed wait on an event that is never signaled (Windows), a poll with no descriptors
+	 * (POSIX, rounded up to whole seconds), or the boot services stall (UEFI).
+	 * @param milliseconds Minimum time to wait; 0 returns at once
+	 */
+	static VOID Sleep(UINT32 milliseconds);
 
 	/**
 	 * @brief Writes data to the connected socket

@@ -290,6 +290,11 @@ struct Error
 		// Kernel32 I/O errors (148)
 		// -------------------------
 		Kernel32_WriteFileFailed = 148,	 // WriteFile call failed
+
+		// -------------------------
+		// Dial errors (149)
+		// -------------------------
+		Dial_BudgetExhausted = 149, // The dial's time budget ran out before a connection
 	};
 
 	/**

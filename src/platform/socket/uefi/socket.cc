@@ -402,9 +402,10 @@ Result<Socket, Error> Socket::Create(const IPAddress &ipAddress, UINT16 portNum)
 // Open (Connect)
 // =============================================================================
 
-Result<VOID, Error> Socket::Open()
+Result<VOID, Error> Socket::Open(UINT32 timeoutMs)
 {
 	LOG_DEBUG("Socket: Open() starting...");
+	UINT32 connectTimeoutMs = (timeoutMs != 0) ? timeoutMs : 5000u;
 
 	UefiSocketContext *sockCtx = (UefiSocketContext *)handle;
 	if (sockCtx->IsConnected)
@@ -470,7 +471,7 @@ Result<VOID, Error> Socket::Open()
 		Status = sockCtx->Tcp6->Connect(sockCtx->Tcp6, &ConnectToken);
 		if (!EFI_ERROR_CHECK(Status) || Status == EFI_NOT_READY)
 		{
-			Status = WaitForCompletion(bs, sockCtx->Tcp6, ConnectToken.CompletionToken.Status, 5000);
+			Status = WaitForCompletion(bs, sockCtx->Tcp6, ConnectToken.CompletionToken.Status, connectTimeoutMs);
 			success = !EFI_ERROR_CHECK(Status) && !EFI_ERROR_CHECK(ConnectToken.CompletionToken.Status);
 		}
 		else
@@ -528,7 +529,7 @@ Result<VOID, Error> Socket::Open()
 		Status = sockCtx->Tcp4->Connect(sockCtx->Tcp4, &ConnectToken);
 		if (!EFI_ERROR_CHECK(Status) || Status == EFI_NOT_READY)
 		{
-			Status = WaitForCompletion(bs, sockCtx->Tcp4, ConnectToken.CompletionToken.Status, 5000);
+			Status = WaitForCompletion(bs, sockCtx->Tcp4, ConnectToken.CompletionToken.Status, connectTimeoutMs);
 			success = !EFI_ERROR_CHECK(Status) && !EFI_ERROR_CHECK(ConnectToken.CompletionToken.Status);
 		}
 		else
@@ -711,6 +712,23 @@ Result<VOID, Error> Socket::Close()
 }
 
 // =============================================================================
+// Sleep
+// =============================================================================
+
+VOID Socket::Sleep(UINT32 milliseconds)
+{
+	if (milliseconds == 0)
+		return;
+
+	EFI_CONTEXT *ctx = GetEfiContext();
+	if (ctx == nullptr || ctx->SystemTable == nullptr || ctx->SystemTable->BootServices == nullptr)
+		return;
+
+	// Stall takes microseconds
+	ctx->SystemTable->BootServices->Stall((USIZE)milliseconds * 1000);
+}
+
+// =============================================================================
 // Bind (not used on UEFI - TCP protocol handles addressing via Configure)
 // =============================================================================
 
@@ -723,10 +741,11 @@ Result<VOID, Error> Socket::Bind([[maybe_unused]] const SockAddr &socketAddress,
 // Read
 // =============================================================================
 
-Result<SSIZE, Error> Socket::Read(Span<CHAR> buffer)
+Result<SSIZE, Error> Socket::Read(Span<CHAR> buffer, UINT32 timeoutMs)
 {
 	PVOID bufferPtr = (PVOID)buffer.Data();
 	UINT32 bufferLength = (UINT32)buffer.Size();
+	UINT32 readTimeoutMs = (timeoutMs != 0) ? timeoutMs : 60000u;
 
 	LOG_DEBUG("Socket: Read(%u bytes) starting...", bufferLength);
 
@@ -768,7 +787,7 @@ Result<SSIZE, Error> Socket::Read(Span<CHAR> buffer)
 		EFI_STATUS Status = sockCtx->Tcp6->Receive(sockCtx->Tcp6, &RxToken);
 		if (!EFI_ERROR_CHECK(Status) || Status == EFI_NOT_READY)
 		{
-			if (!EFI_ERROR_CHECK(WaitForCompletion(bs, sockCtx->Tcp6, RxToken.CompletionToken.Status, 60000)) &&
+			if (!EFI_ERROR_CHECK(WaitForCompletion(bs, sockCtx->Tcp6, RxToken.CompletionToken.Status, readTimeoutMs)) &&
 			    !EFI_ERROR_CHECK(RxToken.CompletionToken.Status))
 				bytesRead = (SSIZE)RxData.DataLength;
 		}
@@ -795,7 +814,7 @@ Result<SSIZE, Error> Socket::Read(Span<CHAR> buffer)
 		EFI_STATUS Status = sockCtx->Tcp4->Receive(sockCtx->Tcp4, &RxToken);
 		if (!EFI_ERROR_CHECK(Status) || Status == EFI_NOT_READY)
 		{
-			if (!EFI_ERROR_CHECK(WaitForCompletion(bs, sockCtx->Tcp4, RxToken.CompletionToken.Status, 60000)) &&
+			if (!EFI_ERROR_CHECK(WaitForCompletion(bs, sockCtx->Tcp4, RxToken.CompletionToken.Status, readTimeoutMs)) &&
 			    !EFI_ERROR_CHECK(RxToken.CompletionToken.Status))
 				bytesRead = (SSIZE)RxData.DataLength;
 		}
