@@ -16,7 +16,7 @@
  * Falls back to IPv4 if the initial IPv6 connection attempt fails.
  * @see https://datatracker.ietf.org/doc/html/rfc6455#section-4
  */
-Result<VOID, Error> WebSocketClient::Open(PCCHAR path, Span<const CHAR> extraHeaders, DialTimeouts timeouts)
+Result<VOID, Error> WebSocketClient::Open(PCCHAR path, Span<const CHAR> extraHeaders, DialTimeouts timeouts, BOOL edgeAttempt)
 {
 	BOOL isSecure = tlsContext.IsSecure();
 	LOG_DEBUG("Opening WebSocket client to %s:%u%s (secure: %s)", hostName, port, path, isSecure ? "true" : "false");
@@ -108,10 +108,14 @@ Result<VOID, Error> WebSocketClient::Open(PCCHAR path, Span<const CHAR> extraHea
 		return Result<VOID, Error>::Err(Error::Ws_WriteFailed);
 	}
 
-	auto headerResult = HttpClient::ReadResponseHeaders(tlsContext, 101);
+	// An edge address that answers with anything but an upgrade is saying it does not serve
+	// the name: the expected outcome of an address-first dial, not an error. The dial records
+	// the attempt where it counts its answers.
+	auto headerResult = HttpClient::ReadResponseHeaders(tlsContext, 101, !edgeAttempt);
 	if (!headerResult)
 	{
-		LOG_ERROR("WebSocket upgrade to %s:%u rejected: no HTTP 101 from server (error: %e)", hostName, port, headerResult.Error());
+		if (!edgeAttempt)
+			LOG_ERROR("WebSocket upgrade to %s:%u rejected: no HTTP 101 from server (error: %e)", hostName, port, headerResult.Error());
 		(VOID)Close();
 		return Result<VOID, Error>::Err(headerResult, Error::Ws_HandshakeFailed);
 	}
@@ -632,10 +636,16 @@ Result<WebSocketClient, Error> WebSocketClient::Create(Span<const CHAR> url, Spa
 			return Result<WebSocketClient, Error>::Err(tlsResult, Error::Ws_CreateFailed);
 		}
 		WebSocketClient client(host, target, port, static_cast<TlsClient &&>(tlsResult.Value()));
-		auto openResult = client.Open(parsedPath, extraHeaders, timeouts);
+		auto openResult = client.Open(parsedPath, extraHeaders, timeouts, isEdge);
 		if (!openResult)
 		{
-			LOG_DEBUG("Address did not complete the upgrade (error: %e)", openResult.Error());
+			// The one line a refused attempt leaves, at debug level: on an edge address it is
+			// the expected outcome of the address-first dial, on the resolved address the
+			// detail of the error the opening handshake already logged
+			if (isEdge)
+				LOG_DEBUG("Edge address did not serve the name (error: %e)", openResult.Error());
+			else
+				LOG_DEBUG("Address did not complete the upgrade (error: %e)", openResult.Error());
 
 			// An answer that is not an upgrade is the edge saying it does not serve the name.
 			// A connect or a read that failed says nothing (the network may not be up yet),

@@ -193,13 +193,16 @@ private:
 	 *        with them); the IPv4 fallback transport takes the same ones. Once the server
 	 *        answers 101 the transport goes back to the socket layer's own waits, so an
 	 *        idle session is never cut short by a dial bound.
+	 * @param edgeAttempt True when the address is a baked edge address tried for its name:
+	 *        an answer that is not an upgrade is then the expected outcome ("not served
+	 *        here") and is not logged as an error.
 	 *
 	 * @see RFC 6455 Section 4 — Opening Handshake
 	 *      https://datatracker.ietf.org/doc/html/rfc6455#section-4
 	 * @see RFC 6455 Section 4.1 — Client Requirements
 	 *      https://datatracker.ietf.org/doc/html/rfc6455#section-4.1
 	 */
-	[[nodiscard]] Result<VOID, Error> Open(PCCHAR path, Span<const CHAR> extraHeaders = Span<const CHAR>(), DialTimeouts timeouts = DialTimeouts());
+	[[nodiscard]] Result<VOID, Error> Open(PCCHAR path, Span<const CHAR> extraHeaders = Span<const CHAR>(), DialTimeouts timeouts = DialTimeouts(), BOOL edgeAttempt = false);
 
 	/**
 	 * @brief Reads exactly buffer.Size() bytes from the TLS transport

@@ -198,6 +198,9 @@ public:
 	 *
 	 * @param client The TLS client to read from
 	 * @param expectedStatus The expected HTTP status code (e.g., 200)
+	 * @param statusMissIsError Log a status other than the expected one as an error. False
+	 *        logs it at debug level instead: for an attempt whose miss is an expected
+	 *        outcome, such as an edge address asked for a name it may not serve.
 	 * @return The Content-Length value (-1 if not present), or an error if status mismatches
 	 *
 	 * @see RFC 9112 Section 4 — Status Line
@@ -205,5 +208,5 @@ public:
 	 * @see RFC 9110 Section 8.6 — Content-Length
 	 *      https://datatracker.ietf.org/doc/html/rfc9110#section-8.6
 	 */
-	[[nodiscard]] static Result<INT64, Error> ReadResponseHeaders(TlsClient &client, UINT16 expectedStatus);
+	[[nodiscard]] static Result<INT64, Error> ReadResponseHeaders(TlsClient &client, UINT16 expectedStatus, BOOL statusMissIsError = true);
 };

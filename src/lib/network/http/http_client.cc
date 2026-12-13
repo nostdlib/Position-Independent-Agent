@@ -258,7 +258,7 @@ Result<VOID, Error> HttpClient::ParseUrl(Span<const CHAR> url, CHAR (&host)[254]
 	return Result<VOID, Error>::Ok();
 }
 
-Result<INT64, Error> HttpClient::ReadResponseHeaders(TlsClient &client, UINT16 expectedStatus)
+Result<INT64, Error> HttpClient::ReadResponseHeaders(TlsClient &client, UINT16 expectedStatus, BOOL statusMissIsError)
 {
 	// Compute expected "XYZ " pattern for the rolling window (big-endian byte order)
 	UINT32 expectedTail =
@@ -360,7 +360,10 @@ Result<INT64, Error> HttpClient::ReadResponseHeaders(TlsClient &client, UINT16 e
 	if (!statusValid)
 	{
 		reason[reasonLength] = '\0';
-		LOG_ERROR("HTTP status %u (%s) received, expected %u", (UINT32)receivedStatus, (PCCHAR)reason, (UINT32)expectedStatus);
+		if (statusMissIsError)
+			LOG_ERROR("HTTP status %u (%s) received, expected %u", (UINT32)receivedStatus, (PCCHAR)reason, (UINT32)expectedStatus);
+		else
+			LOG_DEBUG("HTTP status %u (%s) received, expected %u", (UINT32)receivedStatus, (PCCHAR)reason, (UINT32)expectedStatus);
 		return Result<INT64, Error>::Err(Error::Http_ReadHeadersFailed_Status);
 	}
 
