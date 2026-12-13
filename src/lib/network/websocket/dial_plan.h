@@ -201,6 +201,11 @@ template <typename DialAddressFn, typename ResolveFn>
 		if (again)
 			return again;
 		memory->HasGoodEdge = false;
+
+		// The remembered edge's own answer is not one of "every edge answered": the count
+		// the loop below is judged by is the loop's alone
+		if (trace)
+			trace->EdgeAnswers = 0;
 	}
 
 	if (!(memory && memory->EdgesRefused))

@@ -193,6 +193,8 @@ private:
 		for (USIZE i = 0; i < EdgeAddressCount; i++)
 			ok = ok && script.Logged(i + 1, edges[i], true);
 		ok = ok && script.ResolverCalls == 1 && !memory.HasGoodEdge && memory.EdgesRefused;
+		// The remembered edge's answer does not count: the five of the loop do
+		ok = ok && trace.EdgeAttempts == EdgeAddressCount && trace.EdgeAnswers == EdgeAddressCount;
 
 		if (!ok)
 			LOG_ERROR("Remembered edge refuses: log %u entries, %u resolver calls", (UINT32)script.LogCount, script.ResolverCalls);
