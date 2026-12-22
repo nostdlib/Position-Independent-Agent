@@ -178,7 +178,7 @@ For more information, see the [VSCode WSL documentation](https://code.visualstud
 │       ├── commands.h         # Command types, handler declarations, Context struct
 │       ├── commandsHandler.cc # Command handler implementations
 │       └── screen_capture.h   # Screen capture context
-├── tests/                     # Test suite (30 test suites across all layers)
+├── tests/                     # Test suite (41 test suites across all layers)
 │   ├── start.cc               # Test harness entry point
 │   └── *_tests.h              # Individual test suites
 ├── tools/
@@ -365,7 +365,7 @@ To add a new command:
 
 ## Testing
 
-The project has 38 test suites covering all layers (core, platform, lib). Tests are built as a separate executable using the same codebase.
+The project has 41 test suites covering all layers (core, platform, lib). Tests are built as a separate executable using the same codebase.
 
 #### Build and run tests
 

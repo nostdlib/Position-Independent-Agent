@@ -41,7 +41,12 @@ Result<File, Error> File::Open(PCWCHAR path, INT32 flags)
 	if (flags & File::ModeRead)
 		dwDesiredAccess |= GENERIC_READ;
 	if (flags & File::ModeWrite)
-		dwDesiredAccess |= GENERIC_WRITE;
+	{
+		// NT appends only while the handle has FILE_APPEND_DATA WITHOUT FILE_WRITE_DATA;
+		// with both, writes land at the file pointer — 0 after open — and an
+		// "append" overwrites the file's head. An append handle drops the data bit.
+		dwDesiredAccess |= (flags & File::ModeAppend) ? (GENERIC_WRITE & ~FILE_WRITE_DATA) : GENERIC_WRITE;
+	}
 	if (flags & File::ModeAppend)
 		dwDesiredAccess |= FILE_APPEND_DATA;
 
@@ -130,9 +135,11 @@ Result<VOID, Error> File::Delete(PCWCHAR path)
 
 	InitializeObjectAttributes(&attr, &ntName, OBJ_CASE_INSENSITIVE, nullptr, nullptr);
 
+	// FILE_OPEN_REPARSE_POINT: a symbolic link is deleted as the link itself. Without
+	// it the open follows the link and the delete disposition lands on the TARGET file.
 	auto createResult = NTDLL::ZwCreateFile(&hFile, SYNCHRONIZE | DELETE, &attr, &io, nullptr, 0,
 											FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-											FILE_OPEN, FILE_DELETE_ON_CLOSE | FILE_NON_DIRECTORY_FILE, nullptr, 0);
+											FILE_OPEN, FILE_DELETE_ON_CLOSE | FILE_NON_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT, nullptr, 0);
 
 	if (!createResult)
 	{

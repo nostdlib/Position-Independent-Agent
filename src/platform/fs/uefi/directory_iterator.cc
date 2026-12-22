@@ -140,6 +140,7 @@ Result<VOID, Error> DirectoryIterator::Next()
 	// Fill other fields
 	currentEntry.Size = fileInfo->FileSize;
 	currentEntry.IsDirectory = (fileInfo->Attribute & EFI_FILE_DIRECTORY) != 0;
+	currentEntry.IsLink = false; // UEFI has no links
 	currentEntry.IsDrive = false;
 	currentEntry.VolumeSerial = 0;
 	currentEntry.IsHidden = (fileInfo->Attribute & EFI_FILE_HIDDEN) != 0;

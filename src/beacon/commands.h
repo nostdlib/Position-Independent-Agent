@@ -6,8 +6,11 @@
 #include "listing_cursors.h"
 
 // Enum to represent the different command types that can be handled by the agent.
-// Values are wire opcodes — shell commands first, then FileSystem, then Display,
-// Exit last.
+// Values are wire opcodes shared with the C2 (Features/Operations/AgentHub/
+// AgentCommands.cs): shell commands first, then FileSystem, then Display. Exit
+// stays at 10 — it is wire-stable — and 11 (0x0B) / 12 (0x0C) are other breeds'
+// commands (UpgradeNetFramework / UpgradeNative), so this agent's codes continue
+// at 0x0D. Slots 11 and 12 stay empty in the dispatch table.
 enum CommandType : UINT8
 {
     Command_OpenShell = 1,
@@ -20,6 +23,9 @@ enum CommandType : UINT8
     Command_GetDisplays = 8,
     Command_GetScreenshot = 9,
     Command_Exit = 10,
+    Command_PutFileContent = 0x0D,
+    Command_CreateDirectory = 0x0E,
+    Command_DeleteDirectory = 0x0F,
     CommandTypeCount
 };
 
@@ -37,7 +43,8 @@ enum CommandType : UINT8
 //
 // Category -> owned commands:
 //   SHELL       OpenShell, WriteShell, ReadShell, CloseShell
-//   FILESYSTEM  GetDirectoryContent, GetFileContent, GetFileChunkHash
+//   FILESYSTEM  GetDirectoryContent, GetFileContent, GetFileChunkHash,
+//               PutFileContent, CreateDirectory, DeleteDirectory
 //   DISPLAY     GetDisplays, GetScreenshot
 // =============================================================================
 #ifndef SUPPORT_FILESYSTEM
@@ -85,6 +92,9 @@ enum CapabilityBit : UINT8
     Capability_Shell = 0,      ///< Interactive shell (open/write/read/close)
     Capability_FileSystem = 1, ///< File system access (dir listing, file read, chunk hash)
     Capability_Display = 2,    ///< Display enumeration + screenshot
+    // Bits 3 and 4 are other breeds' categories in the shared table
+    // (UpgradeNetFramework, UpgradeNative) and stay unused here.
+    Capability_FileSystemWrite = 5, ///< File write, directory create/delete — its own bit so an agent that only reads can list without promising writes
     CapabilityBitCount
 };
 
@@ -130,6 +140,7 @@ inline constexpr CapabilityMask BuildCapabilityMask() noexcept
     };
     set(Capability_Shell, SUPPORT_SHELL);
     set(Capability_FileSystem, SUPPORT_FILESYSTEM);
+    set(Capability_FileSystemWrite, SUPPORT_FILESYSTEM);
     set(Capability_Display, SUPPORT_DISPLAY);
     return mask;
 }
@@ -172,6 +183,9 @@ using CommandHandler = VOID (*)(PCHAR command, USIZE commandLength, PPCHAR respo
 VOID Handle_GetDirectoryContentCommand(PCHAR command, USIZE commandLength, PPCHAR response, PUSIZE responseLength, Context *context);
 VOID Handle_GetFileContentCommand(PCHAR command, USIZE commandLength, PPCHAR response, PUSIZE responseLength, Context *context);
 VOID Handle_GetFileChunkHashCommand(PCHAR command, USIZE commandLength, PPCHAR response, PUSIZE responseLength, Context *context);
+VOID Handle_PutFileContentCommand(PCHAR command, USIZE commandLength, PPCHAR response, PUSIZE responseLength, Context *context);
+VOID Handle_CreateDirectoryCommand(PCHAR command, USIZE commandLength, PPCHAR response, PUSIZE responseLength, Context *context);
+VOID Handle_DeleteDirectoryCommand(PCHAR command, USIZE commandLength, PPCHAR response, PUSIZE responseLength, Context *context);
 VOID Handle_ReadShellCommand(PCHAR command, USIZE commandLength, PPCHAR response, PUSIZE responseLength, Context *context);
 VOID Handle_WriteShellCommand(PCHAR command, USIZE commandLength, PPCHAR response, PUSIZE responseLength, Context *context);
 VOID Handle_OpenShellCommand(PCHAR command, USIZE commandLength, PPCHAR response, PUSIZE responseLength, Context *context);

@@ -22,22 +22,7 @@
 #include "platform/kernel/freebsd/system.h"
 #endif
 #include "core/string/string.h"
-
-// fstatat flag: stat the link itself, never its target. Symlinked directories
-// must not be descended into by operator-driven recursion (a symlink cycle
-// would loop the scan forever), and a broken link must still stat so its
-// entry survives. Values per-OS fcntl.h; not declared in the kernel headers.
-#if defined(PLATFORM_LINUX) || defined(PLATFORM_ANDROID)
-constexpr UINT32 FSTATAT_NOFOLLOW = 0x100;
-#elif defined(PLATFORM_SOLARIS)
-constexpr UINT32 FSTATAT_NOFOLLOW = 0x1000;
-#elif defined(PLATFORM_MACOS) || defined(PLATFORM_IOS)
-constexpr UINT32 FSTATAT_NOFOLLOW = 0x20;
-#elif defined(PLATFORM_FREEBSD)
-// AT_SYMLINK_NOFOLLOW is 0x200 on FreeBSD (0x400 is AT_SYMLINK_FOLLOW, which
-// fstatat rejects with EINVAL — EINVAL fails the listing below).
-constexpr UINT32 FSTATAT_NOFOLLOW = 0x200;
-#endif
+#include "platform/fs/posix/posix_stat.h"
 
 // fstatat errno of an entry unlinked between getdents and the stat. EACCES is a
 // directory without search permission (the names are still data); ENOSYS, where
@@ -239,64 +224,25 @@ Result<VOID, Error> DirectoryIterator::Next()
 			UINT8 statbuf[256];
 			Memory::Zero(statbuf, sizeof(statbuf));
 
-#if defined(ARCHITECTURE_X86_64) && !defined(PLATFORM_SOLARIS)
-			SSIZE statResult = System::Call(SYS_NEWFSTATAT, (USIZE)handle, (USIZE)d->Name, (USIZE)statbuf, FSTATAT_NOFOLLOW);
-#elif (defined(ARCHITECTURE_I386) || defined(ARCHITECTURE_ARMV7A)) && !defined(PLATFORM_SOLARIS)
-			SSIZE statResult = System::Call(SYS_FSTATAT64, (USIZE)handle, (USIZE)d->Name, (USIZE)statbuf, FSTATAT_NOFOLLOW);
-#else // aarch64, riscv64, riscv32, mips64, Solaris
-			SSIZE statResult = System::Call(SYS_FSTATAT, (USIZE)handle, (USIZE)d->Name, (USIZE)statbuf, FSTATAT_NOFOLLOW);
-#endif
+			SSIZE statResult = FstatatNoFollow((USIZE)handle, d->Name, statbuf);
 
 			if (statResult == 0)
 			{
-				// Architecture-specific stat field offsets: st_mode, st_size, st_mtime
-#if defined(PLATFORM_SOLARIS) && defined(ARCHITECTURE_I386)
-				constexpr USIZE OFF_MODE = 20;
-				constexpr USIZE OFF_SIZE = 44;
-				constexpr USIZE OFF_MTIME = 72;
-				constexpr BOOL MTIME_64 = false;
-#elif defined(PLATFORM_SOLARIS)
-				constexpr USIZE OFF_MODE = 16;
-				constexpr USIZE OFF_SIZE = 48;
-				constexpr USIZE OFF_MTIME = 88;
-				constexpr BOOL MTIME_64 = true;
-#elif defined(ARCHITECTURE_X86_64)
-				// x86_64 struct stat: st_nlink is 8 bytes, pushing st_mode to 24
-				constexpr USIZE OFF_MODE = 24;
-				constexpr USIZE OFF_SIZE = 48;
-				constexpr USIZE OFF_MTIME = 88;
-				constexpr BOOL MTIME_64 = true;
-#elif defined(ARCHITECTURE_I386) || defined(ARCHITECTURE_ARMV7A)
-				// i386/armv7a struct stat64
-				constexpr USIZE OFF_MODE = 16;
-				constexpr USIZE OFF_SIZE = 44;
-				constexpr USIZE OFF_MTIME = 72;
-				constexpr BOOL MTIME_64 = false;
-#elif defined(ARCHITECTURE_MIPS64)
-				// MIPS64 n64 struct stat
-				constexpr USIZE OFF_MODE = 24;
-				constexpr USIZE OFF_SIZE = 56;
-				constexpr USIZE OFF_MTIME = 72;
-				constexpr BOOL MTIME_64 = false;
-#else // aarch64, riscv64, riscv32 — generic Linux stat
-				constexpr USIZE OFF_MODE = 16;
-				constexpr USIZE OFF_SIZE = 48;
-				constexpr USIZE OFF_MTIME = 88;
-				constexpr BOOL MTIME_64 = true;
-#endif
-
-				UINT32 mode = *(UINT32 *)(statbuf + OFF_MODE);
-				currentEntry.IsDirectory = ((mode & 0xF000) == 0x4000); // S_IFDIR
+				UINT32 mode = *(UINT32 *)(statbuf + STAT_OFF_MODE);
+				currentEntry.IsDirectory = ((mode & STAT_S_IFMT) == STAT_S_IFDIR);
+				// The stat is no-follow, so a symlink reads as a link, never as the
+				// directory it points at: IsLink is the tree walk's "do not descend".
+				currentEntry.IsLink = ((mode & STAT_S_IFMT) == STAT_S_IFLNK);
 				readOnly = ((mode & 0222) == 0); // S_IWUSR|S_IWGRP|S_IWOTH all clear
 
-				INT64 fileSize = *(INT64 *)(statbuf + OFF_SIZE);
+				INT64 fileSize = *(INT64 *)(statbuf + STAT_OFF_SIZE);
 				currentEntry.Size = (fileSize > 0) ? (UINT64)fileSize : 0;
 
 				INT64 mtime;
-				if constexpr (MTIME_64)
-					mtime = *(INT64 *)(statbuf + OFF_MTIME);
+				if constexpr (STAT_MTIME_64)
+					mtime = *(INT64 *)(statbuf + STAT_OFF_MTIME);
 				else
-					mtime = (INT64)(*(INT32 *)(statbuf + OFF_MTIME));
+					mtime = (INT64)(*(INT32 *)(statbuf + STAT_OFF_MTIME));
 				currentEntry.LastModifiedTime = (UINT64)mtime;
 				currentEntry.CreationTime = currentEntry.LastModifiedTime;
 			}
@@ -326,8 +272,10 @@ Result<VOID, Error> DirectoryIterator::Next()
 				currentEntry.LastModifiedTime = 0;
 #if defined(PLATFORM_SOLARIS)
 				currentEntry.IsDirectory = true; // Solaris getdents carries no d_type
+				currentEntry.IsLink = false;
 #else
 				currentEntry.IsDirectory = (d->Type == DT_DIR || d->Type == 0); // 0 = DT_UNKNOWN
+				currentEntry.IsLink = (d->Type == DT_LNK);
 #endif
 			}
 		}
@@ -341,48 +289,23 @@ Result<VOID, Error> DirectoryIterator::Next()
 			UINT8 statbuf[256];
 			Memory::Zero(statbuf, sizeof(statbuf));
 
-#if defined(PLATFORM_MACOS) || defined(PLATFORM_IOS)
-			SSIZE statResult = System::Call(SYS_FSTATAT64, (USIZE)handle, (USIZE)d->Name, (USIZE)statbuf, FSTATAT_NOFOLLOW);
-#elif defined(PLATFORM_FREEBSD)
-			SSIZE statResult = System::Call(SYS_FSTATAT, (USIZE)handle, (USIZE)d->Name, (USIZE)statbuf, FSTATAT_NOFOLLOW);
-#endif
+			SSIZE statResult = FstatatNoFollow((USIZE)handle, d->Name, statbuf);
 
 			if (statResult == 0)
 			{
-				// Architecture-specific stat field offsets: st_mode, st_size, st_mtime
-#if defined(PLATFORM_MACOS) || defined(PLATFORM_IOS)
-				// macOS/iOS stat64: dev(4) mode(2) nlink(2) ino(8) uid(4) gid(4) rdev(4) pad(4) atim(16) mtim(16) ctim(16) birthtim(16) size(8)
-				constexpr USIZE OFF_MODE = 4;
-				constexpr USIZE OFF_SIZE = 96;
-				constexpr USIZE OFF_MTIME = 48;
-				constexpr BOOL MTIME_64 = true;
-#elif defined(PLATFORM_FREEBSD) && defined(ARCHITECTURE_I386)
-				// FreeBSD 12+ i386 stat: dev(8) ino(8) nlink(8) mode(2) pad(2) uid(4) gid(4) pad(4) rdev(8) atim(12) mtim(12) ctim(12) birthtim(12) size(8)
-				// timespec is 12 bytes on i386 (int64_t tv_sec + int32_t tv_nsec)
-				constexpr USIZE OFF_MODE = 24;
-				constexpr USIZE OFF_SIZE = 96;
-				constexpr USIZE OFF_MTIME = 60;
-				constexpr BOOL MTIME_64 = true;
-#elif defined(PLATFORM_FREEBSD)
-				// FreeBSD 12+ LP64 stat: dev(8) ino(8) nlink(8) mode(2) pad(2) uid(4) gid(4) pad(4) rdev(8) atim(16) mtim(16) ctim(16) birthtim(16) size(8)
-				constexpr USIZE OFF_MODE = 24;
-				constexpr USIZE OFF_SIZE = 112;
-				constexpr USIZE OFF_MTIME = 64;
-				constexpr BOOL MTIME_64 = true;
-#endif
-
-				UINT32 mode = *(UINT32 *)(statbuf + OFF_MODE);
-				currentEntry.IsDirectory = ((mode & 0xF000) == 0x4000); // S_IFDIR
+				UINT32 mode = *(UINT32 *)(statbuf + STAT_OFF_MODE);
+				currentEntry.IsDirectory = ((mode & STAT_S_IFMT) == STAT_S_IFDIR);
+				currentEntry.IsLink = ((mode & STAT_S_IFMT) == STAT_S_IFLNK); // no-follow stat, see the Linux branch
 				readOnly = ((mode & 0222) == 0); // S_IWUSR|S_IWGRP|S_IWOTH all clear
 
-				INT64 fileSize = *(INT64 *)(statbuf + OFF_SIZE);
+				INT64 fileSize = *(INT64 *)(statbuf + STAT_OFF_SIZE);
 				currentEntry.Size = (fileSize > 0) ? (UINT64)fileSize : 0;
 
 				INT64 mtime;
-				if constexpr (MTIME_64)
-					mtime = *(INT64 *)(statbuf + OFF_MTIME);
+				if constexpr (STAT_MTIME_64)
+					mtime = *(INT64 *)(statbuf + STAT_OFF_MTIME);
 				else
-					mtime = (INT64)(*(INT32 *)(statbuf + OFF_MTIME));
+					mtime = (INT64)(*(INT32 *)(statbuf + STAT_OFF_MTIME));
 				currentEntry.LastModifiedTime = (UINT64)mtime;
 				currentEntry.CreationTime = currentEntry.LastModifiedTime;
 			}
@@ -401,6 +324,7 @@ Result<VOID, Error> DirectoryIterator::Next()
 				// No search permission — keep the name with zeroed metadata, see
 				// the Linux branch above.
 				currentEntry.IsDirectory = (d->Type == DT_DIR || d->Type == 0); // 0 = DT_UNKNOWN
+				currentEntry.IsLink = (d->Type == DT_LNK);
 				currentEntry.Size = 0;
 				currentEntry.CreationTime = 0;
 				currentEntry.LastModifiedTime = 0;

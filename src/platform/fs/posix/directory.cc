@@ -1,5 +1,7 @@
 #include "platform/fs/directory.h"
+#include "platform/fs/file.h"
 #include "platform/fs/posix/posix_path.h"
+#include "platform/fs/posix/posix_stat.h"
 #include "core/memory/memory.h"
 #include "core/string/string.h"
 #if defined(PLATFORM_LINUX)
@@ -57,4 +59,26 @@ Result<VOID, Error> Directory::Delete(PCWCHAR path)
 	if (result == 0)
 		return Result<VOID, Error>::Ok();
 	return Result<VOID, Error>::Err(Error::Posix((UINT32)(-result)), Error::Fs_DeleteDirFailed);
+}
+
+Result<BOOL, Error> Directory::IsLink(PCWCHAR path)
+{
+	CHAR utf8Path[8192];
+	NormalizePathToUtf8(path, Span<CHAR>(utf8Path));
+
+	// Room for struct stat on every target (the iterator's size), not just Linux x86_64's 144.
+	UINT8 statbuf[256];
+	Memory::Zero(statbuf, sizeof(statbuf));
+	SSIZE result = FstatatNoFollow((USIZE)AT_FDCWD, utf8Path, statbuf);
+	if (result != 0)
+		return Result<BOOL, Error>::Err(Error::Posix((UINT32)(-result)), Error::Fs_PathResolveFailed);
+
+	UINT32 mode = *(UINT32 *)(statbuf + STAT_OFF_MODE);
+	return Result<BOOL, Error>::Ok(((mode & STAT_S_IFMT) == STAT_S_IFLNK));
+}
+
+Result<VOID, Error> Directory::DeleteLink(PCWCHAR path)
+{
+	// unlink never follows a symlink, whatever it points at — a directory included.
+	return File::Delete(path);
 }

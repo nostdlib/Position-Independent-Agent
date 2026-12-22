@@ -134,6 +134,11 @@ Result<File, Error> File::Open(PCWCHAR path, INT32 flags)
 	// Query file size before constructing the File (keeps the constructor trivial)
 	UINT64 size = QueryFileSize(*handle);
 
+	// EFI has no append mode: an append handle starts positioned at the end
+	// (after any truncation, so append+truncate still starts at 0).
+	if (flags & File::ModeAppend)
+		handle->SetPosition(handle, size);
+
 	return Result<File, Error>::Ok(File((PVOID)handle, size));
 }
 

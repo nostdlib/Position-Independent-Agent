@@ -33,4 +33,28 @@ public:
 	 * @return Void on success, or an Error on failure.
 	 */
 	[[nodiscard]] static Result<VOID, Error> Delete(PCWCHAR path);
+
+	/**
+	 * @brief Whether the path itself is a link — a symbolic link on POSIX, a
+	 *        reparse point (symlink or junction) on Windows.
+	 * @details Stats without following the final component (lstat semantics), so
+	 *          a link to a directory answers TRUE. A tree delete starts with this:
+	 *          a link is removed as the link itself and its target is never
+	 *          walked. UEFI has no links and always answers FALSE.
+	 * @param path Null-terminated wide string path.
+	 * @return TRUE for a link, FALSE for an ordinary file or directory, or an
+	 *         Error when the path cannot be stat'ed.
+	 */
+	[[nodiscard]] static Result<BOOL, Error> IsLink(PCWCHAR path);
+
+	/**
+	 * @brief Removes a path that is known to be a link (see IsLink) as the link itself.
+	 * @details The call depends on the link's shape: POSIX unlink removes any
+	 *          symlink; Windows needs the directory delete for a junction or
+	 *          directory symlink and the file delete for a file symlink — the
+	 *          attribute query decides. UEFI has no links and defers to File::Delete.
+	 * @param path Null-terminated wide string path of the link.
+	 * @return Void on success, or an Error if the link could not be removed.
+	 */
+	[[nodiscard]] static Result<VOID, Error> DeleteLink(PCWCHAR path);
 };

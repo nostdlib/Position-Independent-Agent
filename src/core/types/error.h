@@ -160,6 +160,9 @@ struct Error
 		Fs_AccessDenied = 67,  // permission denied (EACCES/EPERM, STATUS_ACCESS_DENIED, EFI_ACCESS_DENIED)
 		Fs_PathNotFound = 68,  // the path no longer exists (ENOENT/ENOTDIR, STATUS_OBJECT_*_NOT_FOUND, EFI_NOT_FOUND)
 		Fs_DeviceGone = 69,	// volume/device removed or dismounted mid-operation
+		// A directory delete on a non-empty directory (ENOTEMPTY, STATUS_DIRECTORY_NOT_EMPTY).
+		// The only free slot near the cause block: 70–87 are allocated below.
+		Fs_DirectoryNotEmpty = 88,
 
 		// -------------------------
 		// Crypto errors (60–63)

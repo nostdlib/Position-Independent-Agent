@@ -1,4 +1,5 @@
 #include "platform/fs/directory.h"
+#include "platform/fs/file.h"
 #include "platform/console/logger.h"
 #include "core/types/primitives.h"
 #include "core/memory/memory.h"
@@ -58,7 +59,10 @@ Result<VOID, Error> Directory::Delete(PCWCHAR path)
 
 	InitializeObjectAttributes(&objAttr, &uniName, 0, nullptr, nullptr);
 
-	auto openResult = NTDLL::ZwOpenFile(&hDir, DELETE | SYNCHRONIZE, &objAttr, &ioStatusBlock, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT);
+	// FILE_OPEN_REPARSE_POINT: a junction or directory symlink is removed as itself.
+	// Without it the open follows the link and sets delete-on-close on the TARGET
+	// directory. A no-op for an ordinary directory.
+	auto openResult = NTDLL::ZwOpenFile(&hDir, DELETE | SYNCHRONIZE, &objAttr, &ioStatusBlock, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_REPARSE_POINT);
 	if (!openResult)
 	{
 		NTDLL::RtlFreeUnicodeString(&uniName);
@@ -79,4 +83,56 @@ Result<VOID, Error> Directory::Delete(PCWCHAR path)
 		return Result<VOID, Error>::Err(setResult, Error::Fs_DeleteDirFailed);
 
 	return Result<VOID, Error>::Ok();
+}
+
+Result<BOOL, Error> Directory::IsLink(PCWCHAR path)
+{
+	OBJECT_ATTRIBUTES objAttr;
+	UNICODE_STRING uniName;
+	FILE_BASIC_INFORMATION fileBasicInfo;
+
+	auto pathResult = NTDLL::RtlDosPathNameToNtPathName_U(path, &uniName, nullptr, nullptr);
+	if (!pathResult)
+		return Result<BOOL, Error>::Err(pathResult, Error::Fs_PathResolveFailed);
+
+	// The attribute query does not traverse a final reparse point (it is what
+	// GetFileAttributes rests on), so a symlink or junction reports its own
+	// attributes — REPARSE_POINT set. Case-insensitive like every other path
+	// resolution here.
+	InitializeObjectAttributes(&objAttr, &uniName, OBJ_CASE_INSENSITIVE, nullptr, nullptr);
+	auto queryResult = NTDLL::ZwQueryAttributesFile(&objAttr, &fileBasicInfo);
+
+	NTDLL::RtlFreeUnicodeString(&uniName);
+
+	if (!queryResult)
+		return Result<BOOL, Error>::Err(queryResult, Error::Fs_PathResolveFailed);
+	if (fileBasicInfo.FileAttributes == 0xFFFFFFFF)
+		return Result<BOOL, Error>::Err(Error::Fs_PathResolveFailed);
+
+	return Result<BOOL, Error>::Ok((fileBasicInfo.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0);
+}
+
+Result<VOID, Error> Directory::DeleteLink(PCWCHAR path)
+{
+	OBJECT_ATTRIBUTES objAttr;
+	UNICODE_STRING uniName;
+	FILE_BASIC_INFORMATION fileBasicInfo;
+
+	auto pathResult = NTDLL::RtlDosPathNameToNtPathName_U(path, &uniName, nullptr, nullptr);
+	if (!pathResult)
+		return Result<VOID, Error>::Err(pathResult, Error::Fs_DeleteFailed);
+
+	InitializeObjectAttributes(&objAttr, &uniName, OBJ_CASE_INSENSITIVE, nullptr, nullptr);
+	auto queryResult = NTDLL::ZwQueryAttributesFile(&objAttr, &fileBasicInfo);
+	NTDLL::RtlFreeUnicodeString(&uniName);
+	if (!queryResult)
+		return Result<VOID, Error>::Err(queryResult, Error::Fs_DeleteFailed);
+	if (fileBasicInfo.FileAttributes == 0xFFFFFFFF)
+		return Result<VOID, Error>::Err(Error::Fs_DeleteFailed); // a dangling link: nothing to shape the call on
+
+	// Both deletes open the reparse point itself (FILE_OPEN_REPARSE_POINT); the
+	// directory one needs FILE_DIRECTORY_FILE, the file one refuses a directory.
+	if ((fileBasicInfo.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0)
+		return Delete(path);
+	return File::Delete(path);
 }

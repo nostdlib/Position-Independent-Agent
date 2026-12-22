@@ -48,11 +48,12 @@ This project solves that: a full C++23 codebase that compiles to position-indepe
 - **Position-Independent** - A custom LLVM pass ([pic-transform](tools/pic-transform/)) eliminates `.data`/`.rodata`/`.bss` sections at compile time, producing binaries with only a `.text` section — fully relocatable as raw shellcode, executable in RX-only memory with no writable pages required
 - **Cross-Platform** - 8 platforms (Windows, Linux, macOS, FreeBSD, Solaris, UEFI, Android, iOS) across 7 architectures (i386, x86_64, armv7a, aarch64, riscv32, riscv64, mips64) via direct syscalls
 - **TLS 1.3 + WebSocket** - Encrypted command-and-control over `wss://` using ChaCha20-Poly1305 AEAD (RFC 8446, RFC 6455)
-- **Binary Command Protocol** - 11 command types over WebSocket:
-  - `Hello` - handshake: `AgentBuildInfo` (API version, agent name id, commit hash — first, so the C2 can determine the packet structure) + `SystemInfo` (machine UUID, hostname, username, CPU architecture, agent platform, OS version) + 64-bit `CapabilityMask`
+- **Binary Command Protocol** - 13 command types over WebSocket (identity rides the upgrade request as HTTP headers, there is no handshake command):
   - `GetDirectoryContent` - Directory listing with metadata, sent page by page when the directory is too big for one frame
-  - `GetFileContent` - File read at offset
+  - `GetFileContent` - File read at offset (download, chunked)
   - `GetFileChunkHash` - SHA-256 hash of file chunk
+  - `PutFileContent` - File write at offset (upload, chunked)
+  - `CreateDirectory` / `DeleteDirectory` - Folder create; folder delete, empty-only or recursive
   - `OpenShell` / `CloseShell` - Interactive shell session lifecycle (PTY on POSIX, `cmd.exe` on Windows)
   - `WriteShell` / `ReadShell` - Shell input/output by server-assigned `shellId`
   - `GetDisplays` - Display enumeration with geometry
@@ -130,7 +131,7 @@ The project is built on a clean layered abstraction that separates concerns and 
 ```
 +-------------------------------------------------------------+
 |  BEACON (Agent Layer)                                       |
-|  Command dispatcher, 11 command handlers, screen capture    |
+|  Command dispatcher, 13 command handlers, screen capture    |
 +-------------------------------------------------------------+
 |  LIB (Runtime Abstraction Layer)                            |
 |  Cryptography, TLS 1.3, HTTP, DNS, WebSocket, JPEG encoder  |
@@ -383,17 +384,13 @@ All OS interaction is through **direct system calls or native kernel APIs** — 
 
 ## Supported Commands
 
-All commands use a binary protocol over WebSocket. Each message starts with a `UINT8` command type byte followed by command-specific payload. Every response begins with a `UINT32` status code (`0` = success, non-zero = error).
+All commands use a binary protocol over WebSocket. Each message starts with a `UINT8` command type byte, then a `UINT32` correlation id (little-endian), then the command-specific payload. Every response begins with a `UINT32` status code (`0` = success, non-zero = error) followed by the echoed correlation id.
 
-### `Hello` (0x00)
+### Identity (no command — WebSocket upgrade headers)
 
-Handshake: returns build metadata first (so the C2 can identify the agent and
-packet structure before parsing the rest), then system identification, and a
-64-bit capability mask so the C2 can determine which feature categories this
-beacon supports.
+There is no handshake command. Build metadata and system identification travel on the upgrade request as `X-Agent-*` headers (built in `main.cc BuildIdentityHeaders`), ending in the 64-bit capability mask so the C2 can determine which feature categories this beacon supports.
 
-- **Request**: No payload (command type byte only)
-- **Response**: `UINT32 status` + `AgentBuildInfo` + `SystemInfo` + `CapabilityMask` (8 bytes)
+`SystemInfo` layout (packed):
 
 `SystemInfo` layout (packed):
 
@@ -417,13 +414,15 @@ beacon supports.
 
 Category bit assignments:
 
-| Bit   | Category   | Commands owned                                                  |
-|-------|------------|-----------------------------------------------------------------|
-| 0     | FileSystem | `GetDirectoryContent`, `GetFileContent`, `GetFileChunkHash`     |
-| 1     | Shell      | `OpenShell`, `CloseShell`, `ReadShell`, `WriteShell`            |
-| 2     | Display    | `GetDisplays`, `GetScreenshot`                                  |
-| —     | (core)     | `Hello`, `Exit` — mandatory, always available, not advertised   |
-| 3–63  | reserved   | 0                                                               |
+| Bit   | Category          | Commands owned                                                  |
+|-------|-------------------|-----------------------------------------------------------------|
+| 0     | Shell             | `OpenShell`, `CloseShell`, `ReadShell`, `WriteShell`            |
+| 1     | FileSystem        | `GetDirectoryContent`, `GetFileContent`, `GetFileChunkHash`     |
+| 2     | Display           | `GetDisplays`, `GetScreenshot`                                  |
+| 3, 4  | other breeds      | `UpgradeNetFramework`, `UpgradeNative` — not this agent's; the codes are reserved in the shared table and stay 0 here |
+| 5     | FileSystemWrite   | `PutFileContent`, `CreateDirectory`, `DeleteDirectory` — its own bit, so a breed that only reads can list without promising writes |
+| —     | (core)            | `Exit` — mandatory, always available, not advertised            |
+| 6–63  | reserved          | 0                                                               |
 
 Which feature categories are supported is fixed at **compile time** by the `SUPPORT_<CATEGORY>` macros (default `1`; override to `0` per build/platform to compile a whole category out — its commands are then neither registered in the dispatch table nor advertised in this mask).
 
@@ -446,7 +445,7 @@ Lists all entries in a directory (excluding `.` and `..`). An empty path enumera
 
 **Paging.** `maxEntries` is clamped to 1..65536 (the C2 asks for 16384). A page stops at that entry count, at 1 MiB of entries, or after 5 seconds of reading — whichever comes first *after at least one entry*, so a slow phone (one COM round trip per object) never outruns the reply and a listing always advances. The agent keeps at most **4 listings open** — a directory handle left open would keep a removable volume from ejecting — and closes one when it ends, on CLOSE, on any read error, when a fifth listing needs its slot (the one read longest ago goes), and whenever the WebSocket session ends. There is no idle timer: the C2 sends CLOSE for every listing it stops reading. A NEXT for a cursor the agent no longer holds answers `66`. A page cut exactly at its entry limit cannot know the directory ended: a listing that fills its last page is ended by one more, empty, page. `paged_listing.h` writes the pages and `listing_cursors.h` holds the open listings (`src/platform/fs/`).
 
-**Error responses carry a detail tail.** Any filesystem command that fails responds with `UINT32 status (=1)` + `UINT32 errorCode` (8 bytes), where `errorCode` is a **platform-independent `ErrorCodes` value** — the beacon classifies its own OS error (errno / NTSTATUS / EFI status) at the failure site into a stable cause code, so consumers never need per-OS code tables: `67` = access denied (`Fs_AccessDenied`), `68` = path not found (`Fs_PathNotFound`), `69` = device/volume removed (`Fs_DeviceGone`), plus the existing failure-site codes (e.g. `59` = path too long, `66` = malformed command, `50` = open failed) when no more specific cause applies. Success responses are unchanged; older C2 parsers stop at the status word and ignore the tail. A listing that fails mid-iteration (volume removed, access revoked) is returned as an error, never as a truncated success.
+**Error responses carry a detail tail.** Any filesystem command that fails responds with `UINT32 status (=1)` + `UINT32 errorCode` (8 bytes), where `errorCode` is a **platform-independent `ErrorCodes` value** — the beacon classifies its own OS error (errno / NTSTATUS / EFI status) at the failure site into a stable cause code, so consumers never need per-OS code tables: `67` = access denied (`Fs_AccessDenied`), `68` = path not found (`Fs_PathNotFound`), `69` = device/volume removed (`Fs_DeviceGone`), `88` = directory not empty (`Fs_DirectoryNotEmpty`), plus the existing failure-site codes (e.g. `59` = path too long, `66` = malformed command, `50` = open failed) when no more specific cause applies. Success responses are unchanged; older C2 parsers stop at the status word and ignore the tail. A listing that fails mid-iteration (volume removed, access revoked) is returned as an error, never as a truncated success.
 
 `entry` layout (variable length, no padding — built by `WireListing` in `src/platform/fs/wire_listing.h`):
 
@@ -488,21 +487,43 @@ Computes a SHA-256 hash of a file chunk.
 - **Request**: `UINT64 chunkSize` + `UINT64 offset` + `CHAR16[] filePath`
 - **Response**: `UINT32 status` + `UINT8[32]` (SHA-256 digest)
 
-### `WriteShell` (0x04)
+### `PutFileContent` (0x0D)
+
+Writes one chunk to a file — the upload counterpart of `GetFileContent`. A large file is uploaded as repeated requests at growing offsets.
+
+- **Request**: `UINT64 size` + `UINT64 offset` + `UINT8 mode` + `CHAR16[] filePath` (NUL-terminated) + `UINT8[size]` data (raw bytes, not base64). `mode` carries the agent's own `File::Open` flags: `0x02` write, `0x04` append, `0x08` create if missing, `0x10` truncate — so the C2 decides whether a missing file is created and an existing one is truncated (an upload sends create|write|truncate for its first chunk and create|write + offset for the rest). `size` must equal the data bytes present and is at most 16 MiB; a mismatch is rejected, never clamped. A mode without write or append is malformed.
+- **Response**: `UINT32 status` + `UINT64 bytesWritten`. A short write answers with the real count; the C2 treats anything but the full chunk as a failure. `offset` is honored unless the mode is append.
+
+### `CreateDirectory` (0x0E)
+
+Creates one directory — a single level, a missing parent fails with `Fs_PathNotFound`.
+
+- **Request**: `CHAR16[] directoryPath` (NUL-terminated)
+- **Response**: `UINT32 status`. A directory that already exists succeeds on every platform.
+
+### `DeleteDirectory` (0x0F)
+
+Deletes a directory — empty-only by default, or everything under it.
+
+- **Request**: `CHAR16[] directoryPath` (NUL-terminated) + `UINT8 flags`, bit 0 (`0x01`) = recursive
+- **Response**: `UINT32 status` + `UINT32 entriesDeleted` + `UINT32 failedEntries`. When the root itself could not be removed the status is `1` and the `UINT32 errorCode` sits between status and counts, so a partial sweep is still visible.
+- Non-recursive on a non-empty directory answers `Fs_DirectoryNotEmpty` (`88`). The recursive walk (`src/platform/fs/tree_delete.h`) never follows a link: a symlink or junction inside the tree is removed as the link itself and its target is left alone, a root that is itself a link is removed the same way, and the walk stops 16 levels down (a deeper directory is counted failed, never skipped silently). A child that cannot be removed is counted and the walk continues.
+
+### `WriteShell` (0x02)
 
 Sends input to an interactive shell session. The shell must be opened first with `OpenShell`. On POSIX platforms, the shell runs in a PTY (pseudo-terminal) for interactive behavior.
 
 - **Request**: `UINT64 shellId` + `UINT8[] input` (raw UTF-8 bytes, trailing null bytes are stripped)
 - **Response**: `UINT32 status`
 
-### `ReadShell` (0x05)
+### `ReadShell` (0x03)
 
 Reads available output from an interactive shell session. On POSIX platforms, stdout and stderr are merged through the PTY.
 
 - **Request**: `UINT64 shellId`
 - **Response**: `UINT32 status` + `UINT8[] data` (null-terminated shell output)
 
-### `GetDisplays` (0x06)
+### `GetDisplays` (0x08)
 
 Enumerates all connected display devices with their geometry.
 
@@ -519,7 +540,7 @@ Enumerates all connected display devices with their geometry.
 | `Height`  | `UINT32` | Vertical resolution in pixels                |
 | `Primary` | `BOOL`   | Whether this is the primary display          |
 
-### `GetScreenshot` (0x07)
+### `GetScreenshot` (0x09)
 
 Captures a JPEG-encoded screenshot of a specified display.
 
@@ -534,21 +555,21 @@ Captures a JPEG-encoded screenshot of a specified display.
 | `imageAsJpeg` | `CHAR[sizeOfData]` | Image                              |
 
 
-### `CloseShell` (0x08)
+### `CloseShell` (0x04)
 
 Closes a shell session, freeing its slot for reuse. Idempotent — safe to call on an id that was never opened or already closed.
 
 - **Request**: `UINT64 shellId`
 - **Response**: `UINT32 status`
 
-### `Exit` (0x09)
+### `Exit` (0x0A)
 
 Gracefully terminates the agent. The handler sets `Context::shouldExit`; the main loop sends the ACK, exits its loops, and tears down through the platform `ExitProcess()` abstraction (on UEFI this maps to `EfiResetShutdown`).
 
 - **Request**: No payload (command type byte only)
 - **Response**: `UINT32 status`
 
-### `OpenShell` (0x0a)
+### `OpenShell` (0x01)
 
 Opens a new interactive shell session. The beacon owns slot assignment: it picks the first free slot in a 256-slot pool, spawns the shell there, and returns the assigned `shellId`. The client must reuse this id for `WriteShell`/`ReadShell`/`CloseShell` rather than choosing its own. The id is a 64-bit value to match pointer width, leaving room for a future revision to ship an opaque handle instead of a slot index.
 

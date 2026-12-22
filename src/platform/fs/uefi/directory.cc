@@ -5,6 +5,7 @@
  */
 
 #include "platform/fs/directory.h"
+#include "platform/fs/file.h"
 #include "platform/fs/uefi/uefi_fs_helpers.h"
 #include "platform/fs/path.h"
 #include "core/memory/memory.h"
@@ -57,4 +58,18 @@ Result<VOID, Error> Directory::Delete(PCWCHAR path)
 	if (EFI_ERROR_CHECK(status))
 		return Result<VOID, Error>::Err(Error::Uefi((UINT32)status), Error::Fs_DeleteDirFailed);
 	return Result<VOID, Error>::Ok();
+}
+
+Result<BOOL, Error> Directory::IsLink(PCWCHAR path)
+{
+	(void)path;
+	// The Simple File System Protocol has no links: a directory entry is what it is.
+	return Result<BOOL, Error>::Ok(false);
+}
+
+Result<VOID, Error> Directory::DeleteLink(PCWCHAR path)
+{
+	// Unreachable while IsLink is always FALSE here; EFI_FILE_PROTOCOL.Delete
+	// works for files and directories alike, so the file call is the safe answer.
+	return File::Delete(path);
 }

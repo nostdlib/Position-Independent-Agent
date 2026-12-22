@@ -41,6 +41,7 @@
  *   UuidTests              - UUID construction, parsing, and serialization tests
  *   VectorTests            - Vector container tests
  *   WebSocketTests         - WebSocket client implementation tests (ws:// and wss://)
+ *   WireFileCommandTests   - WriteFile / DeleteDirectory request parsers (odd addresses, rejections)
  *
  * USAGE:
  *   #include "tests.h"
@@ -100,6 +101,7 @@
 #include "shell_manager_tests.h"
 #include "environment_tests.h"
 #include "wire_listing_tests.h"
+#include "wire_file_commands_tests.h"
 #include "paged_listing_tests.h"
 #include "transport_bench.h"
 #include "screen_bench.h"
@@ -140,6 +142,8 @@ static BOOL RunPIRTests()
 #endif
 	// Pure golden-vector logic (v3 listing encoder) — runs on every arch, MIPS included.
 	RunTestSuite<WireListingTests>(allPassed);
+	// The write-side request parsers (PutFileContent / DeleteDirectory) — pure logic too.
+	RunTestSuite<WireFileCommandTests>(allPassed);
 	// The listing request parser, the cursor table and pages reassembling to the v3 frame
 	// (the page reads need a writable working directory, like FileSystemTests above).
 #if !defined(ARCHITECTURE_MIPS)

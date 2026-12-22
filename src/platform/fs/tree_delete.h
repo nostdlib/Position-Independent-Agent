@@ -1,0 +1,193 @@
+/**
+ * @file tree_delete.h
+ * @brief Directory deletion behind the DeleteDirectory command — empty-only, or the whole tree.
+ *
+ * @details Lives in the platform layer, not the beacon, for the same reason
+ *          wire_listing.h and paged_listing.h do: the test binary swaps
+ *          src/beacon out, and this is the part worth testing.
+ *
+ *          Invariants, in order:
+ *            1. A root that is itself a link is removed as the link; its target
+ *               is never walked, whatever the mode.
+ *            2. Non-recursive is the plain empty-directory delete.
+ *            3. The recursive walk skips "." and ".." (the iterator yields them
+ *               both — descending into ".." would delete the parent tree) and
+ *               never descends into a link. The entry's own flags are not
+ *               trusted alone: on a filesystem that reports d_type unknown, an
+ *               entry whose no-follow stat failed is reported as a plain
+ *               directory even when it is a link, so every directory gets a
+ *               fresh Directory::IsLink check on its path before the walk goes
+ *               in, and one nobody could vouch for is removed as a leaf (a link
+ *               then fails that removal and is counted — its target is safe).
+ *               A link is removed through Directory::DeleteLink, which picks
+ *               the call the link's shape needs. The walk stops at MaxDepth
+ *               levels: a deeper directory is counted failed, never skipped.
+ *            4. A child that cannot be removed is counted and the walk goes on;
+ *               the root's own removal is what decides success.
+ */
+
+#pragma once
+
+#include "platform/fs/directory.h"
+#include "platform/fs/directory_iterator.h"
+#include "platform/fs/file.h"
+#include "platform/fs/paged_listing.h"
+#include "platform/fs/path.h"
+#include "core/memory/memory.h"
+#include "core/string/string.h"
+#include "core/types/result.h"
+
+/// What one TreeDelete::Delete call removed.
+struct TreeDeleteStats
+{
+	UINT32 EntriesDeleted; ///< Files, links and subdirectories removed under the root (0 for an empty-only delete)
+	UINT32 Failed;         ///< Entries that could not be removed and are still there
+};
+
+class TreeDelete
+{
+public:
+	/// Levels the recursive walk descends below the root. One path buffer serves
+	/// the whole walk; a level's stack is its DirectoryIterator (~2 KiB), so the
+	/// cap bounds the walk at a few tens of KiB.
+	static constexpr USIZE MaxDepth = 16;
+	/// Widest path the walk builds — the wire path limit.
+	static constexpr USIZE PathUnits = 2048;
+
+	/// What the walk does with one entry.
+	enum class TreeEntryAction
+	{
+		DeleteFile,      ///< A plain file.
+		DeleteLink,      ///< Removed through Directory::DeleteLink, never walked.
+		Recurse,         ///< A directory the link check cleared, inside the depth cap.
+		DeleteDirectory, ///< Removed as a leaf: an empty one goes; a full, deep or unverified one is counted failed.
+	};
+
+	/// The walk's decision for one entry. The entry's own flags decide first; a
+	/// reported directory is walked only when the fresh no-follow check on its
+	/// path cleared it (`linkCheckOk` with `isLink` false) and the depth cap
+	/// allows. `isLink` means nothing unless `linkCheckOk` is set.
+	static constexpr TreeEntryAction ActionFor(const DirectoryEntry &entry, BOOL linkCheckOk, BOOL isLink, USIZE depth)
+	{
+		if (entry.IsLink || isLink)
+			return TreeEntryAction::DeleteLink;
+		if (!entry.IsDirectory)
+			return TreeEntryAction::DeleteFile;
+		if (linkCheckOk && depth < MaxDepth)
+			return TreeEntryAction::Recurse;
+		return TreeEntryAction::DeleteDirectory;
+	}
+
+	/**
+	 * @brief Deletes a directory: empty-only, or with everything under it.
+	 * @param path Null-terminated wide path of the directory.
+	 * @param recursive TRUE removes the whole tree; FALSE is the plain empty-directory delete.
+	 * @param stats Receives what was removed — on failure too, so the caller can
+	 *        report partial progress.
+	 * @return Void when the root is gone; an Error when it is still there (its
+	 *         removal failed, or it could not be examined).
+	 */
+	[[nodiscard]] static Result<VOID, Error> Delete(PCWCHAR path, BOOL recursive, TreeDeleteStats &stats)
+	{
+		stats.EntriesDeleted = 0;
+		stats.Failed = 0;
+
+		Result<BOOL, Error> link = Directory::IsLink(path);
+		if (!link)
+			return Result<VOID, Error>::Err(link.Error(), Error::Fs_DeleteDirFailed);
+		if (link.Value())
+		{
+			Result<VOID, Error> removed = Directory::DeleteLink(path);
+			if (!removed)
+				return Result<VOID, Error>::Err(removed.Error(), Error::Fs_DeleteDirFailed);
+			stats.EntriesDeleted = 1;
+			return Result<VOID, Error>::Ok();
+		}
+
+		if (!recursive)
+			return Directory::Delete(path);
+
+		// The walk builds every child path in this one buffer: a level appends
+		// its entry's name in place and restores the parent's terminator on return.
+		WCHAR root[PathUnits];
+		USIZE rootLength = StringUtils::Length(path);
+		if (rootLength >= PathUnits)
+			return Result<VOID, Error>::Err(Error::Fs_DeleteDirFailed);
+		Memory::Copy(root, path, (rootLength + 1) * sizeof(WCHAR));
+		return DeleteTree(root, rootLength, 0, stats);
+	}
+
+private:
+	/// Removes everything under the directory held in `path` (`length` units,
+	/// NUL-terminated), then the directory itself.
+	static Result<VOID, Error> DeleteTree(WCHAR *path, USIZE length, USIZE depth, TreeDeleteStats &stats)
+	{
+		Result<DirectoryIterator, Error> created = DirectoryIterator::Create(path);
+		if (!created)
+			return Result<VOID, Error>::Err(created.Error(), Error::Fs_DeleteDirFailed);
+		DirectoryIterator &iterator = created.Value();
+
+		while (true)
+		{
+			Result<VOID, Error> next = iterator.Next();
+			if (!next)
+			{
+				// The clean end is a sentinel, not a failure. Anything else
+				// (volume removed, access revoked mid-read) is a REAL error.
+				const Error &error = next.Error();
+				if (error.Platform != Error::PlatformKind::Runtime || error.Code != Error::Fs_NoMoreEntries)
+				{
+					iterator.Close();
+					return Result<VOID, Error>::Err(error, Error::Fs_DeleteDirFailed);
+				}
+				break;
+			}
+			const DirectoryEntry &entry = iterator.Get();
+			if (PagedListing::IsDotEntry(entry))
+				continue;
+
+			// A name that does not fit is left in place and counted.
+			if (Path::Combine(Span<const WCHAR>(path, length),
+			                  Span<const WCHAR>(entry.Name, StringUtils::Length(entry.Name)),
+			                  Span<WCHAR>(path, PathUnits)) == 0)
+			{
+				stats.Failed++;
+				continue;
+			}
+
+			Result<BOOL, Error> linkCheck = entry.IsDirectory && !entry.IsLink
+				? Directory::IsLink(path)
+				: Result<BOOL, Error>::Ok(false);
+			switch (ActionFor(entry, linkCheck.IsOk(), linkCheck.IsOk() ? linkCheck.Value() : false, depth))
+			{
+				case TreeEntryAction::DeleteLink:
+					Counted(Directory::DeleteLink(path), stats);
+					break;
+				case TreeEntryAction::Recurse:
+					if (DeleteTree(path, StringUtils::Length(path), depth + 1, stats))
+						stats.EntriesDeleted++; // the subdirectory itself; its contents are already counted
+					else
+						stats.Failed++;
+					break;
+				case TreeEntryAction::DeleteDirectory:
+					Counted(Directory::Delete(path), stats);
+					break;
+				default:
+					Counted(File::Delete(path), stats);
+					break;
+			}
+			path[length] = (WCHAR)0; // back to this level's directory
+		}
+		iterator.Close();
+
+		return Directory::Delete(path);
+	}
+
+	static VOID Counted(Result<VOID, Error> result, TreeDeleteStats &stats)
+	{
+		if (result)
+			stats.EntriesDeleted++;
+		else
+			stats.Failed++;
+	}
+};
