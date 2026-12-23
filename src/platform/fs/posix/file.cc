@@ -1,5 +1,6 @@
 #include "platform/fs/file.h"
 #include "platform/fs/posix/posix_path.h"
+#include "platform/fs/posix/posix_stat.h"
 #include "core/memory/memory.h"
 #include "core/string/string.h"
 #if defined(PLATFORM_LINUX)
@@ -158,7 +159,9 @@ Result<VOID, Error> File::Exists(PCWCHAR path)
 
 	UINT8 statbuf[144];
 
-#if (defined(PLATFORM_LINUX) || defined(PLATFORM_ANDROID) || defined(PLATFORM_FREEBSD)) && (defined(ARCHITECTURE_AARCH64) || defined(ARCHITECTURE_RISCV64) || defined(ARCHITECTURE_RISCV32)) || defined(PLATFORM_SOLARIS)
+#if (defined(PLATFORM_LINUX) || defined(PLATFORM_ANDROID)) && defined(ARCHITECTURE_RISCV32)
+	SSIZE result = StatxAsStat((USIZE)AT_FDCWD, utf8Path, 0, statbuf); // riscv32 answers fstatat with ENOSYS
+#elif (defined(PLATFORM_LINUX) || defined(PLATFORM_ANDROID) || defined(PLATFORM_FREEBSD)) && (defined(ARCHITECTURE_AARCH64) || defined(ARCHITECTURE_RISCV64) || defined(ARCHITECTURE_RISCV32)) || defined(PLATFORM_SOLARIS)
 	SSIZE result = System::Call(SYS_FSTATAT, AT_FDCWD, (USIZE)utf8Path, (USIZE)statbuf, 0);
 #elif defined(PLATFORM_MACOS) || defined(PLATFORM_IOS)
 	SSIZE result = System::Call(SYS_STAT64, (USIZE)utf8Path, (USIZE)statbuf);

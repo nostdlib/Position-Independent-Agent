@@ -14,6 +14,7 @@
 #pragma once
 
 #include "core/types/primitives.h"
+#include "core/memory/memory.h"
 #if defined(PLATFORM_LINUX)
 #include "platform/kernel/linux/syscall.h"
 #include "platform/kernel/linux/system.h"
@@ -51,32 +52,6 @@ constexpr UINT32 FSTATAT_NOFOLLOW = 0x200;
 constexpr UINT32 STAT_S_IFMT = 0xF000;
 constexpr UINT32 STAT_S_IFDIR = 0x4000;
 constexpr UINT32 STAT_S_IFLNK = 0xA000;
-
-/**
- * @brief Stats a path without following a final symbolic link (lstat semantics).
- * @param dirFd The directory to resolve a relative path against, as the syscall
- *        takes it: (USIZE)handle of an open directory, or (USIZE)AT_FDCWD for a
- *        path that stands on its own.
- * @param path UTF-8 path, absolute or relative to dirFd.
- * @param statBuffer Receives struct stat (the caller's 144+ byte buffer).
- * @return The raw syscall result: 0 on success, -errno on failure.
- */
-inline SSIZE FstatatNoFollow(USIZE dirFd, PCCHAR path, UINT8 *statBuffer)
-{
-#if defined(PLATFORM_LINUX) || defined(PLATFORM_ANDROID) || defined(PLATFORM_SOLARIS)
-#if defined(ARCHITECTURE_X86_64) && !defined(PLATFORM_SOLARIS)
-	return System::Call(SYS_NEWFSTATAT, dirFd, (USIZE)path, (USIZE)statBuffer, FSTATAT_NOFOLLOW);
-#elif (defined(ARCHITECTURE_I386) || defined(ARCHITECTURE_ARMV7A)) && !defined(PLATFORM_SOLARIS)
-	return System::Call(SYS_FSTATAT64, dirFd, (USIZE)path, (USIZE)statBuffer, FSTATAT_NOFOLLOW);
-#else // aarch64, riscv64, riscv32, mips64, Solaris
-	return System::Call(SYS_FSTATAT, dirFd, (USIZE)path, (USIZE)statBuffer, FSTATAT_NOFOLLOW);
-#endif
-#elif defined(PLATFORM_MACOS) || defined(PLATFORM_IOS)
-	return System::Call(SYS_FSTATAT64, dirFd, (USIZE)path, (USIZE)statBuffer, FSTATAT_NOFOLLOW);
-#elif defined(PLATFORM_FREEBSD)
-	return System::Call(SYS_FSTATAT, dirFd, (USIZE)path, (USIZE)statBuffer, FSTATAT_NOFOLLOW);
-#endif
-}
 
 // struct stat field offsets for the stat above: st_mode, st_size, st_mtime.
 #if defined(PLATFORM_LINUX) || defined(PLATFORM_ANDROID) || defined(PLATFORM_SOLARIS)
@@ -135,4 +110,62 @@ constexpr USIZE STAT_OFF_SIZE = 112;
 constexpr USIZE STAT_OFF_MTIME = 64;
 constexpr BOOL STAT_MTIME_64 = true;
 #endif
+#endif
+
+#if (defined(PLATFORM_LINUX) || defined(PLATFORM_ANDROID)) && defined(ARCHITECTURE_RISCV32)
+// riscv32's statx behind a struct stat the callers can read (defined below).
+inline SSIZE StatxAsStat(USIZE dirFd, PCCHAR path, UINT32 flags, UINT8 *statBuffer);
+#endif
+
+/**
+ * @brief Stats a path without following a final symbolic link (lstat semantics).
+ * @param dirFd The directory to resolve a relative path against, as the syscall
+ *        takes it: (USIZE)handle of an open directory, or (USIZE)AT_FDCWD for a
+ *        path that stands on its own.
+ * @param path UTF-8 path, absolute or relative to dirFd.
+ * @param statBuffer Receives struct stat (the caller's 144+ byte buffer).
+ * @return The raw syscall result: 0 on success, -errno on failure.
+ */
+inline SSIZE FstatatNoFollow(USIZE dirFd, PCCHAR path, UINT8 *statBuffer)
+{
+#if (defined(PLATFORM_LINUX) || defined(PLATFORM_ANDROID)) && defined(ARCHITECTURE_RISCV32)
+	return StatxAsStat(dirFd, path, FSTATAT_NOFOLLOW, statBuffer); // riscv32 has no working fstatat
+#elif defined(PLATFORM_LINUX) || defined(PLATFORM_ANDROID) || defined(PLATFORM_SOLARIS)
+#if defined(ARCHITECTURE_X86_64) && !defined(PLATFORM_SOLARIS)
+	return System::Call(SYS_NEWFSTATAT, dirFd, (USIZE)path, (USIZE)statBuffer, FSTATAT_NOFOLLOW);
+#elif (defined(ARCHITECTURE_I386) || defined(ARCHITECTURE_ARMV7A)) && !defined(PLATFORM_SOLARIS)
+	return System::Call(SYS_FSTATAT64, dirFd, (USIZE)path, (USIZE)statBuffer, FSTATAT_NOFOLLOW);
+#else // aarch64, riscv64, riscv32, mips64, Solaris
+	return System::Call(SYS_FSTATAT, dirFd, (USIZE)path, (USIZE)statBuffer, FSTATAT_NOFOLLOW);
+#endif
+#elif defined(PLATFORM_MACOS) || defined(PLATFORM_IOS)
+	return System::Call(SYS_FSTATAT64, dirFd, (USIZE)path, (USIZE)statBuffer, FSTATAT_NOFOLLOW);
+#elif defined(PLATFORM_FREEBSD)
+	return System::Call(SYS_FSTATAT, dirFd, (USIZE)path, (USIZE)statBuffer, FSTATAT_NOFOLLOW);
+#endif
+}
+
+#if (defined(PLATFORM_LINUX) || defined(PLATFORM_ANDROID)) && defined(ARCHITECTURE_RISCV32)
+/**
+ * @brief riscv32's stat: statx, laid out where the callers read struct stat.
+ * @details The riscv32 kernel surface answers fstatat with ENOSYS — statx is its
+ *          only stat. <paramref name="flags"/> are statx's AT_* flags (0 follows a
+ *          final link, FSTATAT_NOFOLLOW does not); only the three fields the fs
+ *          layer reads are filled, at the generic struct stat offsets: stx_mode
+ *          (u16 at 28), stx_size (at 40), stx_mtime.tv_sec (at 112).
+ */
+inline SSIZE StatxAsStat(USIZE dirFd, PCCHAR path, UINT32 flags, UINT8 *statBuffer)
+{
+	UINT8 statx[256];
+	Memory::Zero(statx, sizeof(statx));
+	SSIZE result = System::Call(SYS_STATX, dirFd, (USIZE)path, (USIZE)flags, (USIZE)STATX_BASIC_STATS, (USIZE)statx);
+	if (result != 0)
+		return result;
+	UINT32 mode = 0;
+	Memory::Copy(&mode, statx + STATX_MODE_OFFSET, sizeof(UINT16));
+	Memory::Copy(statBuffer + STAT_OFF_MODE, &mode, sizeof(UINT32));
+	Memory::Copy(statBuffer + STAT_OFF_SIZE, statx + 40, sizeof(UINT64));
+	Memory::Copy(statBuffer + STAT_OFF_MTIME, statx + 112, sizeof(UINT64));
+	return 0;
+}
 #endif

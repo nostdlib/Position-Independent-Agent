@@ -30,6 +30,9 @@ constexpr USIZE SYS_IOCTL = 29;
 constexpr USIZE SYS_FSTATAT = 79;
 constexpr USIZE SYS_FSTAT = 80;
 constexpr USIZE SYS_UNLINKAT = 35;
+constexpr USIZE SYS_STATX = 291; // riscv32 answers fstatat with ENOSYS under QEMU — statx is the stat that works
+constexpr UINT32 STATX_BASIC_STATS = 0x7FF; // the mask asking for mode, size, blocks and times
+constexpr UINT32 STATX_MODE_OFFSET = 28;    // struct statx: stx_mode (u16) follows stx_gid
 
 // Directory operations
 constexpr USIZE SYS_MKDIRAT = 34;

@@ -985,11 +985,11 @@ private:
 
 	// An entry unlinked between getdents and its stat must not ship as a
 	// zeroed ghost: the iterator drops it and continues with the next entry.
-	// Not assertable on Linux/Android riscv32: that kernel has no fstatat
-	// (statx only), so the iterator keeps the buffered names as they are.
+	// Linux/Android riscv32 stats through statx (FstatatNoFollow's shim), so the
+	// case is assertable there too.
 	static BOOL TestVanishedEntriesSkipped()
 	{
-#if (defined(PLATFORM_LINUX) || defined(PLATFORM_ANDROID) || defined(PLATFORM_MACOS) || defined(PLATFORM_IOS) || defined(PLATFORM_FREEBSD) || defined(PLATFORM_SOLARIS)) && !(defined(ARCHITECTURE_RISCV32) && (defined(PLATFORM_LINUX) || defined(PLATFORM_ANDROID)))
+#if defined(PLATFORM_LINUX) || defined(PLATFORM_ANDROID) || defined(PLATFORM_MACOS) || defined(PLATFORM_IOS) || defined(PLATFORM_FREEBSD) || defined(PLATFORM_SOLARIS)
 		if (!MkDir(L"vanish_dir"))
 		{
 			LOG_ERROR("Failed to create vanish_dir");
