@@ -58,6 +58,11 @@ Result<VOID, Error> Directory::Delete(PCWCHAR path)
 #endif
 	if (result == 0)
 		return Result<VOID, Error>::Ok();
+	// ENOTEMPTY is the one errno whose value differs per POSIX OS (the kernel header
+	// knows this OS's), so it is named as the platform-neutral cause here rather than
+	// feeding a per-OS table into the beacon's classifier.
+	if (result == -ENOTEMPTY)
+		return Result<VOID, Error>::Err(Error(Error::Fs_DirectoryNotEmpty));
 	return Result<VOID, Error>::Err(Error::Posix((UINT32)(-result)), Error::Fs_DeleteDirFailed);
 }
 

@@ -1753,7 +1753,16 @@ private:
 		TreeDeleteStats stats = {0, 0};
 
 		// Empty-only on a non-empty directory: refused, and nothing was touched.
-		if (TreeDelete::Delete(path, false, stats)) { LOG_ERROR("empty-only delete removed a non-empty tree"); return false; }
+		auto refused = TreeDelete::Delete(path, false, stats);
+		if (refused) { LOG_ERROR("empty-only delete removed a non-empty tree"); return false; }
+#if defined(PLATFORM_LINUX) || defined(PLATFORM_ANDROID) || defined(PLATFORM_MACOS) || defined(PLATFORM_IOS) || defined(PLATFORM_FREEBSD) || defined(PLATFORM_SOLARIS)
+		// The POSIX failure site names the cause itself: ENOTEMPTY's value is per OS.
+		if (refused.Error().RootPlatform() != Error::PlatformKind::Runtime || refused.Error().RootCode() != Error::Fs_DirectoryNotEmpty)
+		{
+			LOG_ERROR("non-empty refusal lost its cause: %e", refused.Error());
+			return false;
+		}
+#endif
 		if (stats.EntriesDeleted != 0 || !PathExists(L"tree_dir\\a.txt") || !PathExists(L"tree_dir\\sub\\deep\\c.txt"))
 		{
 			LOG_ERROR("empty-only delete touched the tree");

@@ -9,7 +9,10 @@
  *          Invariants, in order:
  *            1. A root that is itself a link is removed as the link; its target
  *               is never walked, whatever the mode.
- *            2. Non-recursive is the plain empty-directory delete.
+ *            2. Non-recursive is the empty-directory delete — emptiness is
+ *               verified by listing first (DeleteEmpty): EFI's delete removes a
+ *               non-empty directory and reports success, where rmdir and
+ *               RemoveDirectory refuse, so no platform's plain delete is trusted.
  *            3. The recursive walk skips "." and ".." (the iterator yields them
  *               both — descending into ".." would delete the parent tree) and
  *               never descends into a link. The entry's own flags are not
@@ -21,9 +24,11 @@
  *               then fails that removal and is counted — its target is safe).
  *               A link is removed through Directory::DeleteLink, which picks
  *               the call the link's shape needs. The walk stops at MaxDepth
- *               levels: a deeper directory is counted failed, never skipped.
+ *               levels: a deeper directory goes through DeleteEmpty, so it stays
+ *               with its contents and is counted failed, never skipped.
  *            4. A child that cannot be removed is counted and the walk goes on;
- *               the root's own removal is what decides success.
+ *               the root's own removal — empty-only like every directory delete
+ *               here — is what decides success.
  */
 
 #pragma once
@@ -105,7 +110,7 @@ public:
 		}
 
 		if (!recursive)
-			return Directory::Delete(path);
+			return DeleteEmpty(path);
 
 		// The walk builds every child path in this one buffer: a level appends
 		// its entry's name in place and restores the parent's terminator on return.
@@ -118,6 +123,47 @@ public:
 	}
 
 private:
+	/// The iterator's clean end: a runtime sentinel, not a failure.
+	static constexpr BOOL IsEndOfListing(const Error &error)
+	{
+		return error.Platform == Error::PlatformKind::Runtime && error.Code == Error::Fs_NoMoreEntries;
+	}
+
+	/// Removes a directory only when it is empty — verified by listing it first:
+	/// EFI's delete (FAT under OVMF) removes a non-empty directory and reports
+	/// success, where rmdir and RemoveDirectory refuse. A directory holding
+	/// anything is Fs_DirectoryNotEmpty on every platform. Every directory delete
+	/// that must be empty-only goes through here, never through Directory::Delete.
+	[[nodiscard]] static Result<VOID, Error> DeleteEmpty(PCWCHAR path)
+	{
+		Result<DirectoryIterator, Error> created = DirectoryIterator::Create(path);
+		if (!created)
+			return Result<VOID, Error>::Err(created.Error(), Error::Fs_DeleteDirFailed);
+		DirectoryIterator &iterator = created.Value();
+
+		BOOL empty = true;
+		while (empty)
+		{
+			Result<VOID, Error> next = iterator.Next();
+			if (!next)
+			{
+				if (!IsEndOfListing(next.Error()))
+				{
+					const Error &error = next.Error();
+					iterator.Close();
+					return Result<VOID, Error>::Err(error, Error::Fs_DeleteDirFailed);
+				}
+				break;
+			}
+			empty = PagedListing::IsDotEntry(iterator.Get());
+		}
+		iterator.Close();
+
+		if (!empty)
+			return Result<VOID, Error>::Err(Error(Error::Fs_DirectoryNotEmpty));
+		return Directory::Delete(path);
+	}
+
 	/// Removes everything under the directory held in `path` (`length` units,
 	/// NUL-terminated), then the directory itself.
 	static Result<VOID, Error> DeleteTree(WCHAR *path, USIZE length, USIZE depth, TreeDeleteStats &stats)
@@ -134,9 +180,9 @@ private:
 			{
 				// The clean end is a sentinel, not a failure. Anything else
 				// (volume removed, access revoked mid-read) is a REAL error.
-				const Error &error = next.Error();
-				if (error.Platform != Error::PlatformKind::Runtime || error.Code != Error::Fs_NoMoreEntries)
+				if (!IsEndOfListing(next.Error()))
 				{
+					const Error &error = next.Error();
 					iterator.Close();
 					return Result<VOID, Error>::Err(error, Error::Fs_DeleteDirFailed);
 				}
@@ -170,7 +216,7 @@ private:
 						stats.Failed++;
 					break;
 				case TreeEntryAction::DeleteDirectory:
-					Counted(Directory::Delete(path), stats);
+					Counted(DeleteEmpty(path), stats); // a full one (deep, unverified) stays and is counted
 					break;
 				default:
 					Counted(File::Delete(path), stats);
@@ -180,7 +226,9 @@ private:
 		}
 		iterator.Close();
 
-		return Directory::Delete(path);
+		// Whatever the walk could not remove is still here: the root stays with it,
+		// whatever a platform's plain delete would have done to the rest.
+		return DeleteEmpty(path);
 	}
 
 	static VOID Counted(Result<VOID, Error> result, TreeDeleteStats &stats)

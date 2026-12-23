@@ -166,16 +166,18 @@ private:
 		return units;
 	}
 
-	/// Five flag bits + the drive type in bits 5-7 (masked to the 3-bit wire
-	/// field; plain entries carry a placeholder the C2 ignores).
+	/// Five flag bits + bits 5-7: a drive entry carries its 3-bit type there, any
+	/// other entry carries IsLink in bit 5 (a drive is never a link, and the C2
+	/// reads the type bits only when the drive flag is set).
 	static UINT8 EncodeAttrs(const DirectoryEntry &entry)
 	{
+		const UINT32 upper = entry.IsDrive ? ((entry.Type & 7u) << 5) : (entry.IsLink ? 32u : 0u);
 		return (UINT8)((entry.IsDirectory ? 1 : 0)
 					   | (entry.IsDrive ? 2 : 0)
 					   | (entry.IsHidden ? 4 : 0)
 					   | (entry.IsSystem ? 8 : 0)
 					   | (entry.IsReadOnly ? 16 : 0)
-					   | ((entry.Type & 7u) << 5));
+					   | upper);
 	}
 
 	/// LEB128 length of a u64 (1-10 bytes).

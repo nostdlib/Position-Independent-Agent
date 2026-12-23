@@ -147,6 +147,7 @@ constexpr INT32 F_SETFL = 4;
 // errno values
 constexpr INT32 EEXIST = 17;
 constexpr INT32 EINPROGRESS = 36;
+constexpr INT32 ENOTEMPTY = 66;  // BSD numbering; Linux: 39, Solaris: 93
 
 // poll event flags
 constexpr INT16 POLLIN  = 0x0001;

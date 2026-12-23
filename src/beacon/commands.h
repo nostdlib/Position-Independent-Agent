@@ -90,11 +90,10 @@ enum CommandType : UINT8
 enum CapabilityBit : UINT8
 {
     Capability_Shell = 0,      ///< Interactive shell (open/write/read/close)
-    Capability_FileSystem = 1, ///< File system access (dir listing, file read, chunk hash)
+    Capability_FileSystem = 1, ///< File system access (dir listing, file read, chunk hash, file write, directory create/delete)
     Capability_Display = 2,    ///< Display enumeration + screenshot
     // Bits 3 and 4 are other breeds' categories in the shared table
     // (UpgradeNetFramework, UpgradeNative) and stay unused here.
-    Capability_FileSystemWrite = 5, ///< File write, directory create/delete — its own bit so an agent that only reads can list without promising writes
     CapabilityBitCount
 };
 
@@ -140,7 +139,6 @@ inline constexpr CapabilityMask BuildCapabilityMask() noexcept
     };
     set(Capability_Shell, SUPPORT_SHELL);
     set(Capability_FileSystem, SUPPORT_FILESYSTEM);
-    set(Capability_FileSystemWrite, SUPPORT_FILESYSTEM);
     set(Capability_Display, SUPPORT_DISPLAY);
     return mask;
 }

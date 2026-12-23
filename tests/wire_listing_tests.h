@@ -61,7 +61,7 @@ private:
 	static DirectoryEntry MakeEntry(PCWCHAR name, BOOL isDirectory = false, BOOL isDrive = false,
 									BOOL isHidden = false, BOOL isSystem = false, BOOL isReadOnly = false,
 									UINT64 size = 0, UINT64 creationTime = 0, UINT64 lastModifiedTime = 0,
-									UINT32 type = 0, UINT64 volumeSerial = 0)
+									UINT32 type = 0, UINT64 volumeSerial = 0, BOOL isLink = false)
 	{
 		DirectoryEntry entry;
 		Memory::Zero(&entry, sizeof(entry));
@@ -79,6 +79,7 @@ private:
 		entry.LastModifiedTime = lastModifiedTime;
 		entry.Type = type;
 		entry.VolumeSerial = volumeSerial;
+		entry.IsLink = isLink;
 		return entry;
 	}
 
@@ -227,6 +228,28 @@ private:
 			allPassed &= CheckSingleEntry(MakeEntry(L"Photos", true, false, false, false, false, 4096),
 										  ListingTimeEncoding::ListingTime_UnixSeconds,
 										  Dir4096, sizeof(Dir4096), "DirectoryFlag");
+		}
+
+		// --- Link flag: bit 5 on a non-drive entry. The entry's d_type never reaches
+		//     bits 5-7 (a directory symlink with d_type 4 reads as dir|link, not type 4) ---
+		{
+			static const CHAR DirLink[27] = {
+				0, 0, 0, 0, 1, 0, 0, 0, 3, 0, 0, 0,
+				0x21,                       // attrs dir|link
+				0x00, 0, 0, 0, 0, 0, 0, 0, 0,
+				0x03, 0x00, 'l', 'n', 'k'}; // nameLen 3, "lnk"
+			allPassed &= CheckSingleEntry(MakeEntry(L"lnk", true, false, false, false, false, 0, 0, 0, 4, 0, true),
+										  ListingTimeEncoding::ListingTime_UnixSeconds,
+										  DirLink, sizeof(DirLink), "LinkFlag");
+
+			static const CHAR PlainReg[27] = {
+				0, 0, 0, 0, 1, 0, 0, 0, 3, 0, 0, 0,
+				0x00,                       // attrs: a plain file carries no upper bits whatever its d_type
+				0x00, 0, 0, 0, 0, 0, 0, 0, 0,
+				0x03, 0x00, 'r', 'e', 'g'};
+			allPassed &= CheckSingleEntry(MakeEntry(L"reg", false, false, false, false, false, 0, 0, 0, 8, 0, false),
+										  ListingTimeEncoding::ListingTime_UnixSeconds,
+										  PlainReg, sizeof(PlainReg), "PlainEntryCarriesNoTypeBits");
 		}
 
 		// --- Zero-length name entry is still emitted (the C2 drops it) ---

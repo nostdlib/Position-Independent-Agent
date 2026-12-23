@@ -68,24 +68,16 @@ static BOOL DecodeWirePath(PCHAR command, USIZE commandLength, WCHAR *widePath, 
     return true;
 }
 
-// ENOTEMPTY is the one errno whose value differs across the POSIX targets (the
-// EACCES / ENOENT / ENOTDIR cases below agree everywhere): Linux and Android 39,
-// Darwin and FreeBSD 66, Solaris 93.
-#if defined(PLATFORM_LINUX) || defined(PLATFORM_ANDROID)
-constexpr UINT32 ErrnoEnotEmpty = 39;
-#elif defined(PLATFORM_SOLARIS)
-constexpr UINT32 ErrnoEnotEmpty = 93;
-#else
-constexpr UINT32 ErrnoEnotEmpty = 66;
-#endif
-
 // Maps an Error to the platform-INDEPENDENT code carried on the wire. Runtime
 // errors already are platform-independent — their ErrorCodes value passes
 // through unchanged. OS errors (the chain's root) are classified HERE, the
 // only layer that knows which OS produced them, into the Fs_* CAUSE codes:
 // consumers branch on a stable enum and never mirror per-OS code tables.
-// Unmapped OS errors degrade to the chain's outer failure-site code (e.g.
-// Fs_OpenFailed) — still platform-independent, just less specific.
+// The errno values named below agree on every POSIX target; one that differs
+// per OS (ENOTEMPTY) is reported as the cause by the platform layer at the
+// failure site instead. Unmapped OS errors degrade to the chain's outer
+// failure-site code (e.g. Fs_OpenFailed) — still platform-independent, just
+// less specific.
 static UINT32 ClassifyError(const Error &error)
 {
     switch (error.RootPlatform())
@@ -131,8 +123,6 @@ static UINT32 ClassifyError(const Error &error)
         case 2:  // ENOENT
         case 20: // ENOTDIR
             return Error::Fs_PathNotFound;
-        case ErrnoEnotEmpty: // ENOTEMPTY — value per OS, see above
-            return Error::Fs_DirectoryNotEmpty;
         case 6:  // ENXIO
         case 19: // ENODEV
             return Error::Fs_DeviceGone;

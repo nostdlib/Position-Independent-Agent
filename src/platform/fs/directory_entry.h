@@ -24,11 +24,12 @@ struct DirectoryEntry
 	BOOL IsHidden;
 	BOOL IsSystem;
 	BOOL IsReadOnly;
-	UINT64 VolumeSerial;
 	/// TRUE for a symbolic link / junction (a reparse point on Windows, S_IFLNK
 	/// on POSIX) — a link to a directory still reads as IsDirectory. A tree walk
-	/// deletes it as a leaf and never descends into its target. Not on the wire.
+	/// deletes it as a leaf and never descends into its target. On the wire as
+	/// the listing attrs byte's bit 5 (non-drive entries — WireListing::EncodeAttrs).
 	BOOL IsLink;
+	UINT64 VolumeSerial;
 };
 
 #pragma pack(pop)

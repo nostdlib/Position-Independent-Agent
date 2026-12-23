@@ -159,8 +159,10 @@ constexpr INT32 F_SETFL = 4;
 constexpr INT32 EEXIST = 17;
 #if defined(ARCHITECTURE_MIPS64) || defined(ARCHITECTURE_MIPS)
 constexpr INT32 EINPROGRESS = 150;
+constexpr INT32 ENOTEMPTY = 93; // IRIX/SVR4 numbering; the generic ABI says 39
 #else
 constexpr INT32 EINPROGRESS = 115;
+constexpr INT32 ENOTEMPTY = 39;
 #endif
 
 // poll event flags
