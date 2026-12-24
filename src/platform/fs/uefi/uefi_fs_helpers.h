@@ -37,9 +37,13 @@ EFI_FILE_PROTOCOL *GetRootDirectory();
  * @param path Wide-character file path (normalized to backslashes for UEFI)
  * @param mode EFI file mode flags (EFI_FILE_MODE_READ, etc.)
  * @param attributes EFI file attributes
+ * @param openStatus When not null, receives the Open's EFI status — EFI_SUCCESS
+ *        on success, the failure otherwise (a caller that must tell "nothing
+ *        there" from any other failure reads it; it stays EFI_SUCCESS when the
+ *        call failed before the Open, which is itself not EFI_NOT_FOUND).
  * @return File protocol handle, or nullptr on failure
  */
-EFI_FILE_PROTOCOL *OpenFileFromRoot(EFI_FILE_PROTOCOL *root, PCWCHAR path, UINT64 mode, UINT64 attributes);
+EFI_FILE_PROTOCOL *OpenFileFromRoot(EFI_FILE_PROTOCOL *root, PCWCHAR path, UINT64 mode, UINT64 attributes, EFI_STATUS *openStatus = nullptr);
 
 /**
  * @brief Whether an open handle is a directory, read off its EFI_FILE_INFO attributes

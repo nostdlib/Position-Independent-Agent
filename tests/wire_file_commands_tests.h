@@ -29,6 +29,7 @@ public:
 		RunTest(allPassed, &TestWriteRequestModeMask, "Write request: mode masking");
 		RunTest(allPassed, &TestWriteRequestCeiling, "Write request: data ceiling");
 		RunTest(allPassed, &TestDeleteDirectoryRequest, "Delete directory request: flags and rejections");
+		RunTest(allPassed, &TestPathRequest, "Bare path request: exactly one terminated path");
 
 		if (allPassed)
 			LOG_INFO("All Wire File Command tests passed!");
@@ -152,6 +153,13 @@ private:
 		if (FileWriteRequest::Parse(buffer, length)) { LOG_ERROR("truncate at a non-zero offset accepted"); return false; }
 		length = BuildWrite(buffer, 0, 4, 1, (UINT8)(File::ModeWrite | File::ModeAppend | File::ModeTruncate), "f.txt", Span<const UINT8>(data, 4));
 		if (FileWriteRequest::Parse(buffer, length)) { LOG_ERROR("append+truncate at a non-zero offset accepted"); return false; }
+
+		// A truncate the request cannot follow through: with Append (the truncate
+		// lands before an append positioning that can still fail, leaving an
+		// emptied file) — which is also the only truncate without Write that gets
+		// past the write-mode check above.
+		length = BuildWrite(buffer, 0, 4, 0, (UINT8)(File::ModeAppend | File::ModeTruncate), "f.txt", Span<const UINT8>(data, 4));
+		if (FileWriteRequest::Parse(buffer, length)) { LOG_ERROR("append+truncate at offset 0 accepted"); return false; }
 		return true;
 	}
 
@@ -231,6 +239,53 @@ private:
 		// A terminator alone is not a path.
 		UINT8 empty[3] = {0, 0, DeleteDirectoryRequest::Recursive};
 		if (DeleteDirectoryRequest::Parse(empty, sizeof(empty))) { LOG_ERROR("empty path accepted"); return false; }
+		return true;
+	}
+
+	/// Lays out `[CHAR16 path, NUL]` at buffer.
+	static USIZE BuildPath(UINT8 *buffer, PCCHAR path)
+	{
+		USIZE at = 0;
+		for (USIZE i = 0; path[i]; i++) { buffer[at++] = (UINT8)path[i]; buffer[at++] = 0; }
+		buffer[at++] = 0;
+		buffer[at++] = 0;
+		return at;
+	}
+
+	static BOOL TestPathRequest()
+	{
+		UINT8 buffer[32];
+		USIZE length = BuildPath(buffer, "a.txt");
+
+		// The bare-path frame (CreateDirectory, DeleteFile): exactly one terminated path.
+		auto parsed = PathRequest::Parse(buffer, length);
+		if (!parsed || parsed.Value().PathEnd != length) { LOG_ERROR("bare path mis-parsed: %e", parsed.Error()); return false; }
+		// At an odd address, as it arrives after [opcode][corrId].
+		length = BuildPath(buffer + 1, "b.txt");
+		parsed = PathRequest::Parse(buffer + 1, length);
+		if (!parsed || parsed.Value().PathEnd != length) { LOG_ERROR("odd-address bare path mis-parsed"); return false; }
+
+		// Anything after the terminator names a shorter path than the frame carries.
+		length = BuildPath(buffer, "a.txt");
+		buffer[length++] = 0;
+		if (PathRequest::Parse(buffer, length)) { LOG_ERROR("trailing byte after the path accepted"); return false; }
+		buffer[length++] = 0;
+		if (PathRequest::Parse(buffer, length)) { LOG_ERROR("trailing CHAR16 after the path accepted"); return false; }
+
+		// No terminator: the path runs into the frame's end.
+		length = BuildPath(buffer, "a.txt");
+		buffer[length - 2] = 'x';
+		if (PathRequest::Parse(buffer, length)) { LOG_ERROR("unterminated bare path accepted"); return false; }
+
+		// A terminator alone, a single byte, and an odd-length frame.
+		buffer[0] = 0;
+		buffer[1] = 0;
+		if (PathRequest::Parse(buffer, 2)) { LOG_ERROR("empty bare path accepted"); return false; }
+		if (PathRequest::Parse(buffer, 1)) { LOG_ERROR("one-byte frame accepted"); return false; }
+		buffer[0] = 'a';
+		buffer[1] = 0;
+		buffer[2] = 0;
+		if (PathRequest::Parse(buffer, 3)) { LOG_ERROR("odd-length frame accepted"); return false; }
 		return true;
 	}
 };

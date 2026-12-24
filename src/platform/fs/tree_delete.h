@@ -10,7 +10,11 @@
  *            1. A root that is itself a link is removed as the link; its target
  *               is never walked, whatever the mode. A trailing separator is
  *               dropped from the root first: POSIX resolves `link/` as the
- *               target whatever no-follow flag the stat carries.
+ *               target whatever no-follow flag the stat carries — but a drive
+ *               root keeps its separator (`C:` is drive-relative, whatever the
+ *               current directory on that drive is). A root holding a `.` or
+ *               `..` component is refused outright: `/a/b/..` is /a, whose
+ *               contents the walk would delete before its own removal fails.
  *            1b. A POSIX entry whose name holds a literal backslash is left in
  *               place and counted failed — the platform layer normalizes that
  *               character into a separator, so acting on the name would reach a
@@ -65,6 +69,55 @@ public:
 	/// Widest path the walk builds — the wire path limit.
 	static constexpr USIZE PathUnits = 2048;
 
+	static constexpr BOOL IsSeparator(WCHAR unit)
+	{
+		return unit == (WCHAR)'/' || unit == (WCHAR)'\\';
+	}
+
+	/// `C:\` (either separator): without its separator the path is drive-relative
+	/// and names whatever the process's current directory on that drive is.
+	static constexpr BOOL IsDriveRoot(PCWCHAR path, USIZE length)
+	{
+		return length == 3 && path[1] == (WCHAR)':';
+	}
+
+	/**
+	 * @brief The length of a delete root once its trailing separators are dropped.
+	 * @details Both separators are dropped — the platform layer normalizes either
+	 *          into the platform's own — so `link/` never reaches the link check
+	 *          as the link's target. A bare `/` and a drive root keep their one.
+	 */
+	static constexpr USIZE RootLength(PCWCHAR path)
+	{
+		USIZE length = StringUtils::Length(path);
+		while (length > 1 && IsSeparator(path[length - 1]) && !IsDriveRoot(path, length))
+			length--;
+		return length;
+	}
+
+	/// True when any component of the path is `.` or `..`: such a root resolves
+	/// to a directory other than the one it spells, and `/a/b/..` would have its
+	/// contents — /a's — deleted before the walk's own final removal fails.
+	static BOOL HasDotComponent(PCWCHAR path)
+	{
+		USIZE i = 0;
+		while (path[i] != 0)
+		{
+			if (IsSeparator(path[i]))
+			{
+				i++;
+				continue;
+			}
+			const USIZE start = i;
+			while (path[i] != 0 && !IsSeparator(path[i]))
+				i++;
+			const USIZE dots = i - start;
+			if (dots <= 2 && path[start] == (WCHAR)'.' && (dots == 1 || path[start + 1] == (WCHAR)'.'))
+				return true;
+		}
+		return false;
+	}
+
 	/// What the walk does with one entry.
 	enum class TreeEntryAction
 	{
@@ -92,14 +145,15 @@ public:
 	/**
 	 * @brief Deletes a directory: empty-only, or with everything under it.
 	 * @param path Null-terminated wide path of the directory. A trailing separator
-	 *        is dropped first: POSIX resolves `link/` as the link's TARGET whatever
-	 *        no-follow flag the stat carries, so the untrimmed path would pass the
-	 *        link check and walk into the target's tree.
+	 *        is dropped first (RootLength): POSIX resolves `link/` as the link's
+	 *        TARGET whatever no-follow flag the stat carries, so the untrimmed path
+	 *        would pass the link check and walk into the target's tree.
 	 * @param recursive TRUE removes the whole tree; FALSE is the plain empty-directory delete.
 	 * @param stats Receives what was removed — on failure too, so the caller can
 	 *        report partial progress.
 	 * @return Void when the root is gone; an Error when it is still there (its
-	 *         removal failed, or it could not be examined).
+	 *         removal failed, or it could not be examined), and Error::Command_Invalid
+	 *         for a root holding a `.` or `..` component — nothing is touched then.
 	 */
 	[[nodiscard]] static Result<VOID, Error> Delete(PCWCHAR path, BOOL recursive, TreeDeleteStats &stats)
 	{
@@ -108,16 +162,13 @@ public:
 
 		// One buffer serves the whole call: the trimmed root here, every child path below.
 		WCHAR root[PathUnits];
-		USIZE rootLength = StringUtils::Length(path);
-		// Both separators: the platform layer normalizes either into the platform's
-		// own, so a trailing one of either kind would reach the stat as "link/".
-		// A bare "/" (or a drive root) keeps its one separator.
-		while (rootLength > 1 && (path[rootLength - 1] == (WCHAR)'/' || path[rootLength - 1] == (WCHAR)'\\'))
-			rootLength--;
+		const USIZE rootLength = RootLength(path);
 		if (rootLength == 0 || rootLength >= PathUnits)
 			return Result<VOID, Error>::Err(Error::Fs_DeleteDirFailed);
 		Memory::Copy(root, path, rootLength * sizeof(WCHAR));
 		root[rootLength] = (WCHAR)0;
+		if (HasDotComponent(root))
+			return Result<VOID, Error>::Err(Error(Error::Command_Invalid));
 
 		Result<BOOL, Error> link = Directory::IsLink(root);
 		if (!link)

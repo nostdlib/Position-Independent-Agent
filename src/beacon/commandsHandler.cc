@@ -557,13 +557,16 @@ VOID Handle_PutFileContentCommand(PCHAR command, USIZE commandLength, PPCHAR res
 // succeeds on every platform (mkdir -p's idempotence, one level at a time).
 VOID Handle_CreateDirectoryCommand(PCHAR command, USIZE commandLength, PPCHAR response, PUSIZE responseLength, [[maybe_unused]] Context *context)
 {
-    if (commandLength < sizeof(CHAR16))
+    // The frame is exactly one terminated path: a missing terminator or a
+    // trailing byte names a shorter path than the one acted on.
+    Result<PathRequest, Error> parsed = PathRequest::Parse((const UINT8 *)command, commandLength);
+    if (!parsed)
     {
-        WriteErrorDetailResponse(response, responseLength, Error(Error::Command_Invalid));
+        WriteErrorDetailResponse(response, responseLength, parsed.Error());
         return;
     }
     WCHAR directoryPath[2048];
-    if (!DecodeWirePath(command, commandLength, directoryPath, 2048))
+    if (!DecodeWirePath(command, parsed.Value().PathEnd, directoryPath, 2048))
     {
         WriteErrorDetailResponse(response, responseLength, Error(Error::Fs_PathTooLong));
         return;
@@ -636,13 +639,15 @@ VOID Handle_DeleteDirectoryCommand(PCHAR command, USIZE commandLength, PPCHAR re
 // and EFI's delete would otherwise remove a non-empty tree (see file_delete.h).
 VOID Handle_DeleteFileCommand(PCHAR command, USIZE commandLength, PPCHAR response, PUSIZE responseLength, [[maybe_unused]] Context *context)
 {
-    if (commandLength < sizeof(CHAR16) || (command[0] == 0 && command[1] == 0))
+    // Exactly one terminated path, nothing after it (see PathRequest).
+    Result<PathRequest, Error> parsed = PathRequest::Parse((const UINT8 *)command, commandLength);
+    if (!parsed)
     {
-        WriteErrorDetailResponse(response, responseLength, Error(Error::Command_Invalid));
+        WriteErrorDetailResponse(response, responseLength, parsed.Error());
         return;
     }
     WCHAR filePath[2048];
-    if (!DecodeWirePath(command, commandLength, filePath, 2048))
+    if (!DecodeWirePath(command, parsed.Value().PathEnd, filePath, 2048))
     {
         WriteErrorDetailResponse(response, responseLength, Error(Error::Fs_PathTooLong));
         return;

@@ -1,7 +1,7 @@
 /**
  * @file wire_file_commands.h
- * @brief Request layouts of the write-side file commands — PutFileContent (0x0D)
- *        and DeleteDirectory (0x0F).
+ * @brief Request layouts of the write-side file commands — PutFileContent (0x0D),
+ *        CreateDirectory (0x0E), DeleteDirectory (0x0F) and DeleteFile (0x10).
  *
  * @details The payload of a command starts at an odd address (it follows
  *          [opcode][corrId:u32le]), so every multi-byte field is read byte by
@@ -51,10 +51,14 @@ struct FileWriteRequest
 	 * @param length Payload bytes.
 	 * @return The request fields, or Error::Command_Invalid when the frame is
 	 *         truncated, carries an empty path or no terminator, names a mode
-	 *         without Write or Append, truncates at a non-zero offset (the
-	 *         truncate would land before a seek that can still fail, leaving an
-	 *         emptied file — chunk 0 truncates at offset 0), declares a size that
-	 *         differs from the data present, or exceeds FILE_COMMAND_MAX_CHUNK_SIZE.
+	 *         without Write or Append, or names a truncate the request could not
+	 *         follow through: without Write (the file would be emptied by a
+	 *         request that then fails to write), together with Append (the
+	 *         truncate lands before an append positioning that can still fail),
+	 *         or at a non-zero offset (the truncate would land before a seek that
+	 *         can still fail — chunk 0 truncates at offset 0); also when it
+	 *         declares a size that differs from the data present, or exceeds
+	 *         FILE_COMMAND_MAX_CHUNK_SIZE.
 	 */
 	[[nodiscard]] static Result<FileWriteRequest, Error> Parse(const UINT8 *payload, USIZE length)
 	{
@@ -68,8 +72,11 @@ struct FileWriteRequest
 		request.Mode = static_cast<INT32>(modeByte) & ModeMask;
 		if ((request.Mode & (File::ModeWrite | File::ModeAppend)) == 0)
 			return Result<FileWriteRequest, Error>::Err(Error(Error::Command_Invalid));
-		if ((request.Mode & File::ModeTruncate) != 0 && request.Offset != 0)
+		if ((request.Mode & File::ModeTruncate) != 0 &&
+		    ((request.Mode & File::ModeWrite) == 0 || (request.Mode & File::ModeAppend) != 0 || request.Offset != 0))
+		{
 			return Result<FileWriteRequest, Error>::Err(Error(Error::Command_Invalid));
+		}
 
 		// The path ends at the first all-zero CHAR16 unit; the data follows it.
 		request.PathOffset = HeaderSize;
@@ -124,5 +131,41 @@ struct DeleteDirectoryRequest
 		request.PathEnd = pathEnd;
 		request.Flags = payload[pathEnd];
 		return Result<DeleteDirectoryRequest, Error>::Ok(request);
+	}
+};
+
+/**
+ * @brief One bare-path request (CreateDirectory 0x0E, DeleteFile 0x10):
+ *        `[CHAR16 path, NUL-terminated]` — exactly that.
+ *
+ * @details A frame with no terminator, or with bytes after it, is malformed
+ *          rather than a shorter path: acting on the prefix would delete or
+ *          create whatever the first NUL happens to name.
+ */
+struct PathRequest
+{
+	USIZE PathEnd; ///< Payload offset just past the path's terminator
+
+	/**
+	 * @brief Validates a bare-path payload.
+	 * @return The request, or Error::Command_Invalid when the path is empty,
+	 *         carries no terminator, or anything follows the terminator.
+	 */
+	[[nodiscard]] static Result<PathRequest, Error> Parse(const UINT8 *payload, USIZE length)
+	{
+		if (length < 2 * sizeof(CHAR16))
+			return Result<PathRequest, Error>::Err(Error(Error::Command_Invalid));
+
+		const USIZE maxUnits = length / sizeof(CHAR16);
+		USIZE units = 0;
+		while (units < maxUnits && (payload[units * 2] | payload[units * 2 + 1]) != 0)
+			units++;
+		const USIZE pathEnd = (units + 1) * sizeof(CHAR16);
+		if (units == 0 || units >= maxUnits || length != pathEnd)
+			return Result<PathRequest, Error>::Err(Error(Error::Command_Invalid)); // empty, unterminated, or trailing bytes
+
+		PathRequest request = {};
+		request.PathEnd = pathEnd;
+		return Result<PathRequest, Error>::Ok(request);
 	}
 };

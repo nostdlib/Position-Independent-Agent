@@ -491,14 +491,14 @@ Computes a SHA-256 hash of a file chunk.
 
 Writes one chunk to a file — the upload counterpart of `GetFileContent`. A large file is uploaded as repeated requests at growing offsets.
 
-- **Request**: `UINT64 size` + `UINT64 offset` + `UINT8 mode` + `CHAR16[] filePath` (NUL-terminated) + `UINT8[size]` data (raw bytes, not base64). `mode` carries the agent's own `File::Open` flags: `0x02` write, `0x04` append, `0x08` create if missing, `0x10` truncate — so the C2 decides whether a missing file is created and an existing one is truncated (an upload sends create|write|truncate for its first chunk and create|write + offset for the rest). `size` must equal the data bytes present and is at most 16 MiB; a mismatch is rejected, never clamped. A mode without write or append is malformed, and so is a truncate at a non-zero offset: the truncate would land before a seek that can still fail, leaving an emptied file — chunk 0 truncates at offset 0.
+- **Request**: `UINT64 size` + `UINT64 offset` + `UINT8 mode` + `CHAR16[] filePath` (NUL-terminated) + `UINT8[size]` data (raw bytes, not base64). `mode` carries the agent's own `File::Open` flags: `0x02` write, `0x04` append, `0x08` create if missing, `0x10` truncate — so the C2 decides whether a missing file is created and an existing one is truncated (an upload sends create|write|truncate for its first chunk and create|write + offset for the rest). `size` must equal the data bytes present and is at most 16 MiB; a mismatch is rejected, never clamped. A mode without write or append is malformed, and so is a truncate the request could not follow through — without write (the file would be emptied by a request that then fails to write), together with append (the truncate lands before an append positioning that can still fail), or at a non-zero offset (before a seek that can still fail). In every such case the file would be left emptied — chunk 0 truncates at offset 0 with write.
 - **Response**: `UINT32 status` + `UINT64 bytesWritten`. A short write answers with the real count; the C2 treats anything but the full chunk as a failure. `offset` is honored unless the mode is append.
 
 ### `CreateDirectory` (0x0E)
 
 Creates one directory — a single level, a missing parent fails with `Fs_PathNotFound`.
 
-- **Request**: `CHAR16[] directoryPath` (NUL-terminated)
+- **Request**: `CHAR16[] directoryPath` (NUL-terminated) — exactly that: a frame with no terminator, or with bytes after it, is `Command_Invalid` (the prefix would name a shorter path than the frame carries).
 - **Response**: `UINT32 status`. A directory that already exists succeeds on every platform.
 
 ### `DeleteDirectory` (0x0F)
@@ -507,13 +507,13 @@ Deletes a directory — empty-only by default, or everything under it.
 
 - **Request**: `CHAR16[] directoryPath` (NUL-terminated) + `UINT8 flags`, bit 0 (`0x01`) = recursive
 - **Response**: `UINT32 status` + `UINT32 entriesDeleted` + `UINT32 failedEntries`. When the root itself could not be removed the status is `1` and the `UINT32 errorCode` sits between status and counts, so a partial sweep is still visible.
-- Non-recursive on a non-empty directory answers `Fs_DirectoryNotEmpty` (`88`). The recursive walk (`src/platform/fs/tree_delete.h`) never follows a link: a symlink or junction inside the tree is removed as the link itself and its target is left alone, a root that is itself a link is removed the same way, and the walk stops 16 levels down (a deeper directory is counted failed, never skipped silently). A child that cannot be removed is counted and the walk continues. A trailing separator on the root is dropped first (POSIX resolves `link/` as the link's target whatever no-follow flag the stat carries), and on POSIX an entry whose name holds a literal backslash is left in place and counted — the platform layer would normalize it into a separator and reach a different entry.
+- Non-recursive on a non-empty directory answers `Fs_DirectoryNotEmpty` (`88`). The recursive walk (`src/platform/fs/tree_delete.h`) never follows a link: a symlink or junction inside the tree is removed as the link itself and its target is left alone, a root that is itself a link is removed the same way, and the walk stops 16 levels down (a deeper directory is counted failed, never skipped silently). A child that cannot be removed is counted and the walk continues. A trailing separator on the root is dropped first (POSIX resolves `link/` as the link's target whatever no-follow flag the stat carries; a drive root keeps its separator — `C:` is drive-relative), a root holding a `.` or `..` component is refused with `Command_Invalid` before anything is touched (`/a/b/..` is `/a`, whose contents the walk would otherwise delete before its own removal fails), and on POSIX an entry whose name holds a literal backslash is left in place and counted — the platform layer would normalize it into a separator and reach a different entry.
 
 ### `DeleteFile` (0x10)
 
 Deletes one file. A symbolic link or junction is removed as the link itself, never as what it points at. A directory is refused with `Fs_IsDirectory` (`89`) before anything is touched — on every platform, by the agent's own check (`src/platform/fs/file_delete.h`): EFI's delete would otherwise remove a non-empty directory and report success. A missing path answers `Fs_PathNotFound`.
 
-- **Request**: `CHAR16[] filePath` (NUL-terminated)
+- **Request**: `CHAR16[] filePath` (NUL-terminated) — exactly that, as with `CreateDirectory`.
 - **Response**: `UINT32 status`. A failure is `UINT32 status = 1` + `UINT32 errorCode`.
 
 ### `WriteShell` (0x02)

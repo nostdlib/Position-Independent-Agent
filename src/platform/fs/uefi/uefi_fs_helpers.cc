@@ -92,8 +92,10 @@ EFI_FILE_PROTOCOL *GetRootDirectory()
 	return nullptr;
 }
 
-EFI_FILE_PROTOCOL *OpenFileFromRoot(EFI_FILE_PROTOCOL *root, PCWCHAR path, UINT64 mode, UINT64 attributes)
+EFI_FILE_PROTOCOL *OpenFileFromRoot(EFI_FILE_PROTOCOL *root, PCWCHAR path, UINT64 mode, UINT64 attributes, EFI_STATUS *openStatus)
 {
+	if (openStatus != nullptr)
+		*openStatus = EFI_SUCCESS;
 	if (root == nullptr || path == nullptr)
 		return nullptr;
 
@@ -104,6 +106,8 @@ EFI_FILE_PROTOCOL *OpenFileFromRoot(EFI_FILE_PROTOCOL *root, PCWCHAR path, UINT6
 
 	EFI_FILE_PROTOCOL *handle = nullptr;
 	EFI_STATUS status = root->Open(root, &handle, (CHAR16 *)normalizedBuf, mode, attributes);
+	if (openStatus != nullptr)
+		*openStatus = status;
 
 	if (EFI_ERROR_CHECK(status))
 		return nullptr;

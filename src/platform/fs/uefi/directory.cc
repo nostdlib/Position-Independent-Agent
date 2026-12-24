@@ -74,13 +74,20 @@ Result<BOOL, Error> Directory::Exists(PCWCHAR path)
 		return Result<BOOL, Error>::Err(Error::Fs_PathResolveFailed);
 
 	// Open takes a file path as readily as a directory's, so the open decides
-	// nothing — the attribute does. Nothing to open is an answer, not a failure: a
-	// caller that goes on to act on the path hears the real error. A query that
-	// fails is NOT "not a directory": the caller must not go on to delete.
-	EFI_FILE_PROTOCOL *handle = OpenFileFromRoot(root, path, EFI_FILE_MODE_READ, 0);
+	// nothing — the attribute does. Nothing there is an answer, not a failure: a
+	// caller that goes on to act on the path hears the real error. Any OTHER open
+	// failure is not "not a directory" — the path's type is unknown, and a caller
+	// about to delete must not go on (a destructive open can succeed where this
+	// one failed, and EFI's delete removes a directory as readily as a file).
+	EFI_STATUS openStatus = EFI_SUCCESS;
+	EFI_FILE_PROTOCOL *handle = OpenFileFromRoot(root, path, EFI_FILE_MODE_READ, 0, &openStatus);
 	root->Close(root);
 	if (handle == nullptr)
-		return Result<BOOL, Error>::Ok(false);
+	{
+		if (openStatus == EFI_NOT_FOUND)
+			return Result<BOOL, Error>::Ok(false);
+		return Result<BOOL, Error>::Err(Error::Uefi((UINT32)openStatus), Error::Fs_PathResolveFailed);
+	}
 
 	BOOL isDirectory = false;
 	EFI_STATUS status = QueryIsDirectory(handle, &isDirectory);

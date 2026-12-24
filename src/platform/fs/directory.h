@@ -55,7 +55,9 @@ public:
 	 *          real failure from the call it makes. This is the check a file delete
 	 *          makes before touching anything: EFI's delete removes a non-empty
 	 *          directory and reports success, so no platform's plain file delete is
-	 *          trusted with a directory path.
+	 *          trusted with a directory path. Only "not there" is an answer: an open
+	 *          that fails for any other reason (UEFI reports the status) leaves the
+	 *          type unknown and is an Error, so that delete stops.
 	 * @param path Null-terminated wide string path.
 	 * @return TRUE for a directory, FALSE for a file, a link or a missing path, or an
 	 *         Error when the path cannot be examined.

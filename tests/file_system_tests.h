@@ -62,6 +62,7 @@ public:
 		RunTest(allPassed, &TestIteratorRefusesAFile, "Directory iterator refuses a file path");
 		RunTest(allPassed, &TestTreeDeleteTrailingSeparator, "Tree delete drops a trailing separator before the link check");
 		RunTest(allPassed, &TestTreeDeleteBackslashName, "Tree delete leaves a POSIX name holding a backslash in place");
+		RunTest(allPassed, &TestTreeDeleteRootForms, "Tree delete: root separators, drive roots and dot components");
 		RunTest(allPassed, &TestCleanup, "Cleanup files and directories");
 
 		if (allPassed)
@@ -2108,6 +2109,44 @@ private:
 #else
 		return true;
 #endif
+	}
+
+	static BOOL TestTreeDeleteRootForms()
+	{
+		// RootLength: trailing separators go; a bare root and a drive root keep theirs
+		// (C: is drive-relative, whatever the current directory on that drive is).
+		if (TreeDelete::RootLength(L"/") != 1 || TreeDelete::RootLength(L"C:\\") != 3 || TreeDelete::RootLength(L"C:/") != 3)
+		{
+			LOG_ERROR("a root separator was dropped");
+			return false;
+		}
+		if (TreeDelete::RootLength(L"/a/b/") != 4 || TreeDelete::RootLength(L"/a/b//") != 4 || TreeDelete::RootLength(L"rel\\dir\\") != 7 || TreeDelete::RootLength(L"a") != 1)
+		{
+			LOG_ERROR("trailing separators not dropped");
+			return false;
+		}
+
+		// Dot components: "/a/b/.." is /a and "./x" is x — neither names the
+		// directory it spells; ".hidden", "..b" and "b..." are ordinary names.
+		if (!TreeDelete::HasDotComponent(L"/a/b/..") || !TreeDelete::HasDotComponent(L"/a/./b") || !TreeDelete::HasDotComponent(L"..") ||
+		    TreeDelete::HasDotComponent(L"/a/b") || TreeDelete::HasDotComponent(L"/a/.hidden") ||
+		    TreeDelete::HasDotComponent(L"/a/..b") || TreeDelete::HasDotComponent(L"/a/b..."))
+		{
+			LOG_ERROR("dot components mis-read");
+			return false;
+		}
+
+		// The walk itself: "<root>/dot_dir/.." must be refused with the parent's
+		// contents intact — the walk never lists /a through "/a/b/..".
+		if (!MkDir(L"dot_dir") || !WriteTestFile(L"keeper.txt", "keep")) { LOG_ERROR("dot-component fixture"); return false; }
+		WCHAR path[160];
+		BuildTestPath(L"dot_dir\\..", Span<WCHAR>(path));
+		TreeDeleteStats stats = {0, 0};
+		if (TreeDelete::Delete(path, true, stats) || stats.EntriesDeleted != 0) { LOG_ERROR("a dot-component root was walked"); return false; }
+		BuildTestPath(L".\\dot_dir", Span<WCHAR>(path));
+		if (TreeDelete::Delete(path, true, stats) || stats.EntriesDeleted != 0) { LOG_ERROR("a dot-component root was walked"); return false; }
+		if (!PathExists(L"keeper.txt") || !PathExists(L"dot_dir")) { LOG_ERROR("a refused root cost an entry"); return false; }
+		return RmFile(L"keeper.txt") && RmDir(L"dot_dir");
 	}
 
 	static BOOL TestCleanup()
