@@ -48,15 +48,20 @@ constexpr UINT32 FSTATAT_NOFOLLOW = 0x20;
 constexpr UINT32 FSTATAT_NOFOLLOW = 0x200;
 #endif
 
-/// st_mode file-type bits and the two the fs layer distinguishes.
+/// st_mode file-type bits and the three the fs layer distinguishes.
 constexpr UINT32 STAT_S_IFMT = 0xF000;
 constexpr UINT32 STAT_S_IFDIR = 0x4000;
+constexpr UINT32 STAT_S_IFREG = 0x8000;
 constexpr UINT32 STAT_S_IFLNK = 0xA000;
 
 /// ENOENT — 2 on every POSIX target (unlike ENOTEMPTY, which the kernel headers
 /// own per OS): the stat of a path that is not there, the one failure the fs
 /// layer answers with a value instead of an error.
 constexpr UINT32 STAT_ENOENT = 2;
+
+/// EINVAL — 22 on every POSIX target: the refusal of an open target that is not
+/// a regular file (a FIFO would block the open itself).
+constexpr UINT32 STAT_EINVAL = 22;
 
 /// ENOTDIR — 20 on Linux, Android and FreeBSD alike: what a directory open
 /// carrying O_DIRECTORY answers for a plain file, and what the handle check
@@ -138,31 +143,48 @@ inline SSIZE StatxAsStat(USIZE dirFd, PCCHAR path, UINT32 flags, UINT8 *statBuff
 #endif
 
 /**
- * @brief Stats a path without following a final symbolic link (lstat semantics).
+ * @brief Stats a path with the fstatat flags the caller names (the one dispatch
+ *        every stat in the POSIX fs layer goes through).
  * @param dirFd The directory to resolve a relative path against, as the syscall
  *        takes it: (USIZE)handle of an open directory, or (USIZE)AT_FDCWD for a
  *        path that stands on its own.
  * @param path UTF-8 path, absolute or relative to dirFd.
+ * @param flags The fstatat AT_* flags (FSTATAT_NOFOLLOW for lstat semantics, 0
+ *        to follow a final link).
  * @param statBuffer Receives struct stat (the caller's 144+ byte buffer).
  * @return The raw syscall result: 0 on success, -errno on failure.
  */
-inline SSIZE FstatatNoFollow(USIZE dirFd, PCCHAR path, UINT8 *statBuffer)
+inline SSIZE Fstatat(USIZE dirFd, PCCHAR path, UINT32 flags, UINT8 *statBuffer)
 {
 #if (defined(PLATFORM_LINUX) || defined(PLATFORM_ANDROID)) && defined(ARCHITECTURE_RISCV32)
-	return StatxAsStat(dirFd, path, FSTATAT_NOFOLLOW, statBuffer); // riscv32 has no working fstatat
+	return StatxAsStat(dirFd, path, flags, statBuffer); // riscv32 has no working fstatat
 #elif defined(PLATFORM_LINUX) || defined(PLATFORM_ANDROID) || defined(PLATFORM_SOLARIS)
 #if defined(ARCHITECTURE_X86_64) && !defined(PLATFORM_SOLARIS)
-	return System::Call(SYS_NEWFSTATAT, dirFd, (USIZE)path, (USIZE)statBuffer, FSTATAT_NOFOLLOW);
+	return System::Call(SYS_NEWFSTATAT, dirFd, (USIZE)path, (USIZE)statBuffer, (USIZE)flags);
 #elif (defined(ARCHITECTURE_I386) || defined(ARCHITECTURE_ARMV7A)) && !defined(PLATFORM_SOLARIS)
-	return System::Call(SYS_FSTATAT64, dirFd, (USIZE)path, (USIZE)statBuffer, FSTATAT_NOFOLLOW);
+	return System::Call(SYS_FSTATAT64, dirFd, (USIZE)path, (USIZE)statBuffer, (USIZE)flags);
 #else // aarch64, riscv64, riscv32, mips64, Solaris
-	return System::Call(SYS_FSTATAT, dirFd, (USIZE)path, (USIZE)statBuffer, FSTATAT_NOFOLLOW);
+	return System::Call(SYS_FSTATAT, dirFd, (USIZE)path, (USIZE)statBuffer, (USIZE)flags);
 #endif
 #elif defined(PLATFORM_MACOS) || defined(PLATFORM_IOS)
-	return System::Call(SYS_FSTATAT64, dirFd, (USIZE)path, (USIZE)statBuffer, FSTATAT_NOFOLLOW);
+	return System::Call(SYS_FSTATAT64, dirFd, (USIZE)path, (USIZE)statBuffer, (USIZE)flags);
 #elif defined(PLATFORM_FREEBSD)
-	return System::Call(SYS_FSTATAT, dirFd, (USIZE)path, (USIZE)statBuffer, FSTATAT_NOFOLLOW);
+	return System::Call(SYS_FSTATAT, dirFd, (USIZE)path, (USIZE)statBuffer, (USIZE)flags);
 #endif
+}
+
+/// lstat semantics: a final symbolic link is read as the link itself, never as
+/// its target — the check the tree walk and the per-entry metadata make.
+inline SSIZE FstatatNoFollow(USIZE dirFd, PCCHAR path, UINT8 *statBuffer)
+{
+	return Fstatat(dirFd, path, FSTATAT_NOFOLLOW, statBuffer);
+}
+
+/// stat semantics: a final symbolic link is followed — the type that answers is
+/// the target's, which is what an open would reach.
+inline SSIZE FstatFollow(USIZE dirFd, PCCHAR path, UINT8 *statBuffer)
+{
+	return Fstatat(dirFd, path, 0, statBuffer);
 }
 
 #if (defined(PLATFORM_LINUX) || defined(PLATFORM_ANDROID)) && defined(ARCHITECTURE_RISCV32)

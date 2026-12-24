@@ -52,6 +52,9 @@ public:
 	 * end, and fails the open when the end cannot be found rather than write over
 	 * the file's head). A UEFI write handle is opened for reading as well: FAT
 	 * under OVMF answers EFI_NOT_FOUND for an existing file opened write-only.
+	 * On POSIX a write or append open refuses an existing target that is not a
+	 * regular file or a directory (a FIFO with no reader would block the open
+	 * itself); a missing path is left to the open.
 	 * The returned File owns the handle and closes it on destruction (RAII).
 	 * @param path Null-terminated wide string file path.
 	 * @param flags Bitmask of ModeRead, ModeWrite, ModeAppend, ModeCreate, ModeTruncate, ModeBinary.

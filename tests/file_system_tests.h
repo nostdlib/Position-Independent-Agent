@@ -59,6 +59,7 @@ public:
 		RunTest(allPassed, &TestDirectoryExists, "Directory exists: directory, file, missing path, link");
 		RunTest(allPassed, &TestFileDelete, "File delete: file, directory refused, missing path, link");
 		RunTest(allPassed, &TestAppendWritesAtEnd, "Append lands at the end of the file");
+		RunTest(allPassed, &TestWriteRefusesSpecialFiles, "Write opens refuse a FIFO (never block on the open)");
 		RunTest(allPassed, &TestIteratorRefusesAFile, "Directory iterator refuses a file path");
 		RunTest(allPassed, &TestTreeDeleteTrailingSeparator, "Tree delete drops a trailing separator before the link check");
 		RunTest(allPassed, &TestTreeDeleteBackslashName, "Tree delete leaves a POSIX name holding a backslash in place");
@@ -2034,6 +2035,31 @@ private:
 		return RmFile(L"append.bin");
 	}
 
+	static BOOL TestWriteRefusesSpecialFiles()
+	{
+#if defined(PLATFORM_LINUX) && defined(TEST_HAS_DIR_SYSCALLS)
+		// A FIFO with no reader blocks open(O_WRONLY) before a byte is written —
+		// the command loop would never return. An upload target that exists must
+		// be a regular file; the open refuses anything else before the syscall.
+		constexpr USIZE S_IFIFO = 0x1000;
+		(void)System::Call(TEST_SYS_MKNODAT, (USIZE)-100, (USIZE)"test_io_root/upload.fifo", (USIZE)(S_IFIFO | 0600), (USIZE)0);
+		WCHAR path[160];
+		BuildTestPath(L"upload.fifo", Span<WCHAR>(path));
+		BOOL ok = true;
+		auto first = File::Open(path, File::ModeCreate | File::ModeWrite | File::ModeTruncate);
+		if (first) { first.Value().Close(); LOG_ERROR("a FIFO opened as an upload target"); ok = false; }
+		auto appended = File::Open(path, File::ModeWrite | File::ModeAppend);
+		if (appended) { appended.Value().Close(); LOG_ERROR("a FIFO opened for append"); ok = false; }
+		(void)System::Call(TEST_SYS_UNLINKAT, (USIZE)-100, (USIZE)"test_io_root/upload.fifo", (USIZE)0);
+
+		// A regular file still opens for writing, and a missing one is created.
+		if (!WriteTestFile(L"regular.txt", "ok") || !RmFile(L"regular.txt")) ok = false;
+		return ok;
+#else
+		return true;
+#endif
+	}
+
 	static BOOL TestIteratorRefusesAFile()
 	{
 		// A file path is not a directory, whatever Open takes: iterating one must
@@ -2113,11 +2139,18 @@ private:
 
 	static BOOL TestTreeDeleteRootForms()
 	{
-		// RootLength: trailing separators go; a bare root and a drive root keep theirs
-		// (C: is drive-relative, whatever the current directory on that drive is).
-		if (TreeDelete::RootLength(L"/") != 1 || TreeDelete::RootLength(L"C:\\") != 3 || TreeDelete::RootLength(L"C:/") != 3)
+		// RootLength: trailing separators go; a bare root keeps its one, and so does a
+		// drive root — on Windows alone, where `C:` is drive-relative (whatever the
+		// current directory on that drive is); elsewhere `x:` is an ordinary name
+		// and a link so named must lose its separator like any other root.
+#if defined(PLATFORM_WINDOWS)
+		constexpr USIZE driveRootLength = 3;
+#else
+		constexpr USIZE driveRootLength = 2;
+#endif
+		if (TreeDelete::RootLength(L"/") != 1 || TreeDelete::RootLength(L"C:\\") != driveRootLength || TreeDelete::RootLength(L"C:/") != driveRootLength)
 		{
-			LOG_ERROR("a root separator was dropped");
+			LOG_ERROR("a root separator was dropped or kept on the wrong platform");
 			return false;
 		}
 		if (TreeDelete::RootLength(L"/a/b/") != 4 || TreeDelete::RootLength(L"/a/b//") != 4 || TreeDelete::RootLength(L"rel\\dir\\") != 7 || TreeDelete::RootLength(L"a") != 1)
@@ -2125,6 +2158,29 @@ private:
 			LOG_ERROR("trailing separators not dropped");
 			return false;
 		}
+
+		// A bare filesystem root is never a delete root; a mounted path is not bare.
+#if defined(PLATFORM_WINDOWS)
+		if (!TreeDelete::IsFilesystemRoot(L"C:\\") || !TreeDelete::IsFilesystemRoot(L"C:") || !TreeDelete::IsFilesystemRoot(L"\\") ||
+		    !TreeDelete::IsFilesystemRoot(L"\\\\srv\\share") || !TreeDelete::IsFilesystemRoot(L"\\\\srv\\share\\") ||
+		    TreeDelete::IsFilesystemRoot(L"C:\\work") || TreeDelete::IsFilesystemRoot(L"\\\\srv\\share\\dir") || TreeDelete::IsFilesystemRoot(L"C"))
+		{
+			LOG_ERROR("Windows root forms mis-read");
+			return false;
+		}
+#elif defined(PLATFORM_UEFI)
+		if (!TreeDelete::IsFilesystemRoot(L"\\") || !TreeDelete::IsFilesystemRoot(L"/") || TreeDelete::IsFilesystemRoot(L"\\test_io_root"))
+		{
+			LOG_ERROR("UEFI root forms mis-read");
+			return false;
+		}
+#else
+		if (!TreeDelete::IsFilesystemRoot(L"/") || TreeDelete::IsFilesystemRoot(L"/tmp") || TreeDelete::IsFilesystemRoot(L"C:\\") || TreeDelete::IsFilesystemRoot(L""))
+		{
+			LOG_ERROR("POSIX root forms mis-read");
+			return false;
+		}
+#endif
 
 		// Dot components: "/a/b/.." is /a and "./x" is x — neither names the
 		// directory it spells; ".hidden", "..b" and "b..." are ordinary names.

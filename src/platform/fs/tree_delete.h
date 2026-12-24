@@ -10,11 +10,14 @@
  *            1. A root that is itself a link is removed as the link; its target
  *               is never walked, whatever the mode. A trailing separator is
  *               dropped from the root first: POSIX resolves `link/` as the
- *               target whatever no-follow flag the stat carries — but a drive
- *               root keeps its separator (`C:` is drive-relative, whatever the
- *               current directory on that drive is). A root holding a `.` or
- *               `..` component is refused outright: `/a/b/..` is /a, whose
- *               contents the walk would delete before its own removal fails.
+ *               target whatever no-follow flag the stat carries — but on Windows
+ *               a drive root keeps its separator (`C:` is drive-relative,
+ *               whatever the current directory on that drive is). A bare
+ *               filesystem root and a root holding a `.` or `..` component are
+ *               refused outright (IsFilesystemRoot, HasDotComponent): `/` would
+ *               lose every writable descendant before the root's own removal
+ *               fails, and `/a/b/..` is /a, whose contents the walk would
+ *               delete before its own removal fails.
  *            1b. A POSIX entry whose name holds a literal backslash is left in
  *               place and counted failed — the platform layer normalizes that
  *               character into a separator, so acting on the name would reach a
@@ -76,9 +79,59 @@ public:
 
 	/// `C:\` (either separator): without its separator the path is drive-relative
 	/// and names whatever the process's current directory on that drive is.
+	/// Drive syntax exists on Windows alone — elsewhere `x:` is an ordinary name,
+	/// and a link so named must lose its trailing separator like any other root.
 	static constexpr BOOL IsDriveRoot(PCWCHAR path, USIZE length)
 	{
+#if defined(PLATFORM_WINDOWS)
 		return length == 3 && path[1] == (WCHAR)':';
+#else
+		(void)path;
+		(void)length;
+		return false;
+#endif
+	}
+
+	/// A bare filesystem root — `/` on POSIX, the volume root on UEFI, and on
+	/// Windows a drive root (`C:\`), a bare designator (`C:`, drive-relative),
+	/// the current drive's root (`\`) or a share root (`\\server\share`) — is
+	/// never a delete root: the walk would remove every writable descendant and
+	/// then fail on the root itself. A mounted path (`/mnt/data`, `D:\work`) is
+	/// not a bare root and deletes as usual.
+	static BOOL IsFilesystemRoot(PCWCHAR root)
+	{
+#if defined(PLATFORM_WINDOWS)
+		const USIZE length = StringUtils::Length(root);
+		if (length == 0)
+			return false;
+		if (length == 1 && IsSeparator(root[0]))
+			return true;
+		// A designator with or without its separator: `C:` is drive-relative.
+		if (length == 2 && root[1] == (WCHAR)':')
+			return true;
+		if (IsDriveRoot(root, length))
+			return true;
+		if (length >= 2 && IsSeparator(root[0]) && IsSeparator(root[1]))
+		{
+			// `\\server\share`, nothing after the share name. Anything under it
+			// (`\\server\share\dir`) is a directory on the share, not its root.
+			USIZE i = 2;
+			while (root[i] != 0 && !IsSeparator(root[i]))
+				i++;
+			if (root[i] == 0)
+				return false;
+			i++;
+			const USIZE shareStart = i;
+			while (root[i] != 0 && !IsSeparator(root[i]))
+				i++;
+			return i > shareStart && root[i] == 0;
+		}
+		return false;
+#elif defined(PLATFORM_UEFI)
+		return IsSeparator(root[0]) && root[1] == 0;
+#else
+		return root[0] == (WCHAR)'/' && root[1] == 0;
+#endif
 	}
 
 	/**
@@ -153,7 +206,8 @@ public:
 	 *        report partial progress.
 	 * @return Void when the root is gone; an Error when it is still there (its
 	 *         removal failed, or it could not be examined), and Error::Command_Invalid
-	 *         for a root holding a `.` or `..` component — nothing is touched then.
+	 *         for a bare filesystem root or one holding a `.` or `..` component —
+	 *         nothing is touched then.
 	 */
 	[[nodiscard]] static Result<VOID, Error> Delete(PCWCHAR path, BOOL recursive, TreeDeleteStats &stats)
 	{
@@ -167,7 +221,7 @@ public:
 			return Result<VOID, Error>::Err(Error::Fs_DeleteDirFailed);
 		Memory::Copy(root, path, rootLength * sizeof(WCHAR));
 		root[rootLength] = (WCHAR)0;
-		if (HasDotComponent(root))
+		if (IsFilesystemRoot(root) || HasDotComponent(root))
 			return Result<VOID, Error>::Err(Error(Error::Command_Invalid));
 
 		Result<BOOL, Error> link = Directory::IsLink(root);
