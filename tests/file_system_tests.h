@@ -2219,6 +2219,32 @@ private:
 			return false;
 		}
 
+		// A name the platform layer would rewrite is unreachable: the walk leaves it
+		// in place rather than act on the entry the rewritten path names.
+#if defined(PLATFORM_WINDOWS)
+		if (!TreeDelete::NameEscapesNormalization(L"file.") || !TreeDelete::NameEscapesNormalization(L"file ") ||
+		    TreeDelete::NameEscapesNormalization(L"a.b") || TreeDelete::NameEscapesNormalization(L"a\\b") ||
+		    TreeDelete::NameEscapesNormalization(L""))
+		{
+			LOG_ERROR("Windows normalization-escaping names mis-read");
+			return false;
+		}
+#elif defined(PLATFORM_UEFI)
+		if (TreeDelete::NameEscapesNormalization(L"file.") || TreeDelete::NameEscapesNormalization(L"file ") ||
+		    TreeDelete::NameEscapesNormalization(L"a\\b") || TreeDelete::NameEscapesNormalization(L""))
+		{
+			LOG_ERROR("UEFI names mis-read as escaping normalization");
+			return false;
+		}
+#else
+		if (!TreeDelete::NameEscapesNormalization(L"a\\b") || TreeDelete::NameEscapesNormalization(L"file.") ||
+		    TreeDelete::NameEscapesNormalization(L"file ") || TreeDelete::NameEscapesNormalization(L""))
+		{
+			LOG_ERROR("POSIX normalization-escaping names mis-read");
+			return false;
+		}
+#endif
+
 		// The walk itself: "<root>/dot_dir/.." must be refused with the parent's
 		// contents intact — the walk never lists /a through "/a/b/..".
 		if (!MkDir(L"dot_dir") || !WriteTestFile(L"keeper.txt", "keep")) { LOG_ERROR("dot-component fixture"); return false; }

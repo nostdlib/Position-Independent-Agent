@@ -18,10 +18,11 @@
  *               lose every writable descendant before the root's own removal
  *               fails, and `/a/b/..` is /a, whose contents the walk would
  *               delete before its own removal fails.
- *            1b. A POSIX entry whose name holds a literal backslash is left in
- *               place and counted failed — the platform layer normalizes that
- *               character into a separator, so acting on the name would reach a
- *               different entry.
+ *            1b. A POSIX entry whose name holds a literal backslash, or a Windows
+ *               entry whose name ends in a period or space, is left in place and
+ *               counted failed — the platform layer normalizes the one into a
+ *               separator and strips the other, so acting on the name would reach
+ *               a different entry.
  *            2. Non-recursive is the empty-directory delete — emptiness is
  *               verified by listing first (DeleteEmpty): EFI's delete removes a
  *               non-empty directory and reports success, where rmdir and
@@ -207,6 +208,33 @@ public:
 		return false;
 	}
 
+	/**
+	 * @brief True when acting on an entry through its name would reach a different
+	 *        entry than the one listed.
+	 * @details On POSIX the platform layer turns a literal backslash into a
+	 *          separator; on Windows path normalization strips a trailing period
+	 *          or space, so `foo.` and `foo ` are unreachable by path and the open
+	 *          would land on `foo`. Such an entry is left in place and counted,
+	 *          never acted on. UEFI names hold neither. A Windows root spelled
+	 *          the NT way (`\\?\C:\work`) is not normalized, so there the check is
+	 *          merely conservative: such an entry stays and the root with it.
+	 */
+	static constexpr BOOL NameEscapesNormalization(PCWCHAR name)
+	{
+#if defined(PLATFORM_WINDOWS)
+		const USIZE length = StringUtils::Length(name);
+		return length > 0 && (name[length - 1] == (WCHAR)'.' || name[length - 1] == (WCHAR)' ');
+#elif defined(PLATFORM_UEFI)
+		(void)name;
+		return false;
+#else
+		for (USIZE i = 0; name[i] != 0; i++)
+			if (name[i] == (WCHAR)'\\')
+				return true;
+		return false;
+#endif
+	}
+
 	/// What the walk does with one entry.
 	enum class TreeEntryAction
 	{
@@ -285,23 +313,6 @@ private:
 	static constexpr BOOL IsEndOfListing(const Error &error)
 	{
 		return error.Platform == Error::PlatformKind::Runtime && error.Code == Error::Fs_NoMoreEntries;
-	}
-
-	/// A POSIX name may hold a literal backslash — a legal filename character there —
-	/// and every platform call the walk makes normalizes it into a separator, so the
-	/// child path would name a different entry. Such an entry is left in place and
-	/// counted. Windows and UEFI names cannot hold one.
-	static constexpr BOOL NameEscapesNormalization(PCWCHAR name)
-	{
-#if defined(PLATFORM_WINDOWS) || defined(PLATFORM_UEFI)
-		(void)name;
-		return false;
-#else
-		for (USIZE i = 0; name[i] != 0; i++)
-			if (name[i] == (WCHAR)'\\')
-				return true;
-		return false;
-#endif
 	}
 
 	/// Removes a directory only when it is empty — verified by listing it first:
