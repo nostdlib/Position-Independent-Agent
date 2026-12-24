@@ -20,6 +20,12 @@
 NOINLINE EFI_GUID MakeFsProtocolGuid();
 
 /**
+ * @brief Build EFI_FILE_INFO_ID on the stack (no .rdata)
+ * @return EFI_GUID {09576E92-6D3F-11D2-8E39-00A0C969723B}
+ */
+NOINLINE EFI_GUID MakeFileInfoGuid();
+
+/**
  * @brief Get the root directory handle from the first working filesystem
  * @return Root directory file protocol handle, or nullptr on failure
  */

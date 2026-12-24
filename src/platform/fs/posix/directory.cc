@@ -82,6 +82,27 @@ Result<BOOL, Error> Directory::IsLink(PCWCHAR path)
 	return Result<BOOL, Error>::Ok(((mode & STAT_S_IFMT) == STAT_S_IFLNK));
 }
 
+Result<BOOL, Error> Directory::Exists(PCWCHAR path)
+{
+	CHAR utf8Path[8192];
+	NormalizePathToUtf8(path, Span<CHAR>(utf8Path));
+
+	UINT8 statbuf[256];
+	Memory::Zero(statbuf, sizeof(statbuf));
+	SSIZE result = FstatatNoFollow((USIZE)AT_FDCWD, utf8Path, statbuf);
+	if (result != 0)
+	{
+		// Not there is an answer, not a failure; the caller's own call reports
+		// anything else.
+		if ((UINT32)(-result) == STAT_ENOENT)
+			return Result<BOOL, Error>::Ok(false);
+		return Result<BOOL, Error>::Err(Error::Posix((UINT32)(-result)), Error::Fs_PathResolveFailed);
+	}
+
+	UINT32 mode = *(UINT32 *)(statbuf + STAT_OFF_MODE);
+	return Result<BOOL, Error>::Ok(((mode & STAT_S_IFMT) == STAT_S_IFDIR));
+}
+
 Result<VOID, Error> Directory::DeleteLink(PCWCHAR path)
 {
 	// unlink never follows a symlink, whatever it points at — a directory included.

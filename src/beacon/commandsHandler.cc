@@ -7,6 +7,7 @@
 #include "wire_file_commands.h"
 #include "paged_listing.h"
 #include "tree_delete.h"
+#include "file_delete.h"
 #include "path.h"
 #include "string.h"
 #include "math.h"
@@ -627,6 +628,35 @@ VOID Handle_DeleteDirectoryCommand(PCHAR command, USIZE commandLength, PPCHAR re
         writer.Write<UINT32>(ClassifyError(deleted.Error()));
     writer.Write<UINT32>(stats.EntriesDeleted);
     writer.Write<UINT32>(stats.Failed);
+}
+
+// Deletes one file — or one link as itself. Request: [path:CHAR16..NUL].
+// Reply: [status:u32]; a failure is [status=1][errorCode:u32]. A directory is
+// refused (Fs_IsDirectory) before anything is touched — it has its own command,
+// and EFI's delete would otherwise remove a non-empty tree (see file_delete.h).
+VOID Handle_DeleteFileCommand(PCHAR command, USIZE commandLength, PPCHAR response, PUSIZE responseLength, [[maybe_unused]] Context *context)
+{
+    if (commandLength < sizeof(CHAR16) || (command[0] == 0 && command[1] == 0))
+    {
+        WriteErrorDetailResponse(response, responseLength, Error(Error::Command_Invalid));
+        return;
+    }
+    WCHAR filePath[2048];
+    if (!DecodeWirePath(command, commandLength, filePath, 2048))
+    {
+        WriteErrorDetailResponse(response, responseLength, Error(Error::Fs_PathTooLong));
+        return;
+    }
+    LOG_INFO("DeleteFile: %ws", filePath);
+
+    Result<VOID, Error> deleted = FileDelete::Delete(filePath);
+    if (!deleted)
+    {
+        LOG_ERROR("DeleteFile failed on %ws: %e", filePath, deleted.Error());
+        WriteErrorDetailResponse(response, responseLength, deleted.Error());
+        return;
+    }
+    WriteErrorResponse(response, responseLength, StatusCode::StatusSuccess);
 }
 
 // Open (spawn) a shell. Request: (none). Response: [status:4][shellId:8].

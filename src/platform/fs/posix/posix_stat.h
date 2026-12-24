@@ -53,6 +53,11 @@ constexpr UINT32 STAT_S_IFMT = 0xF000;
 constexpr UINT32 STAT_S_IFDIR = 0x4000;
 constexpr UINT32 STAT_S_IFLNK = 0xA000;
 
+/// ENOENT — 2 on every POSIX target (unlike ENOTEMPTY, which the kernel headers
+/// own per OS): the stat of a path that is not there, the one failure the fs
+/// layer answers with a value instead of an error.
+constexpr UINT32 STAT_ENOENT = 2;
+
 // struct stat field offsets for the stat above: st_mode, st_size, st_mtime.
 #if defined(PLATFORM_LINUX) || defined(PLATFORM_ANDROID) || defined(PLATFORM_SOLARIS)
 #if defined(PLATFORM_SOLARIS) && defined(ARCHITECTURE_I386)

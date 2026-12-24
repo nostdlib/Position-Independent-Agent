@@ -26,6 +26,7 @@ enum CommandType : UINT8
     Command_PutFileContent = 0x0D,
     Command_CreateDirectory = 0x0E,
     Command_DeleteDirectory = 0x0F,
+    Command_DeleteFile = 0x10,
     CommandTypeCount
 };
 
@@ -44,7 +45,7 @@ enum CommandType : UINT8
 // Category -> owned commands:
 //   SHELL       OpenShell, WriteShell, ReadShell, CloseShell
 //   FILESYSTEM  GetDirectoryContent, GetFileContent, GetFileChunkHash,
-//               PutFileContent, CreateDirectory, DeleteDirectory
+//               PutFileContent, CreateDirectory, DeleteDirectory, DeleteFile
 //   DISPLAY     GetDisplays, GetScreenshot
 // =============================================================================
 #ifndef SUPPORT_FILESYSTEM
@@ -184,6 +185,7 @@ VOID Handle_GetFileChunkHashCommand(PCHAR command, USIZE commandLength, PPCHAR r
 VOID Handle_PutFileContentCommand(PCHAR command, USIZE commandLength, PPCHAR response, PUSIZE responseLength, Context *context);
 VOID Handle_CreateDirectoryCommand(PCHAR command, USIZE commandLength, PPCHAR response, PUSIZE responseLength, Context *context);
 VOID Handle_DeleteDirectoryCommand(PCHAR command, USIZE commandLength, PPCHAR response, PUSIZE responseLength, Context *context);
+VOID Handle_DeleteFileCommand(PCHAR command, USIZE commandLength, PPCHAR response, PUSIZE responseLength, Context *context);
 VOID Handle_ReadShellCommand(PCHAR command, USIZE commandLength, PPCHAR response, PUSIZE responseLength, Context *context);
 VOID Handle_WriteShellCommand(PCHAR command, USIZE commandLength, PPCHAR response, PUSIZE responseLength, Context *context);
 VOID Handle_OpenShellCommand(PCHAR command, USIZE commandLength, PPCHAR response, PUSIZE responseLength, Context *context);

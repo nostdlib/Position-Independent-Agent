@@ -112,6 +112,38 @@ Result<BOOL, Error> Directory::IsLink(PCWCHAR path)
 	return Result<BOOL, Error>::Ok((fileBasicInfo.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0);
 }
 
+Result<BOOL, Error> Directory::Exists(PCWCHAR path)
+{
+	OBJECT_ATTRIBUTES objAttr;
+	UNICODE_STRING uniName;
+	FILE_BASIC_INFORMATION fileBasicInfo;
+
+	auto pathResult = NTDLL::RtlDosPathNameToNtPathName_U(path, &uniName, nullptr, nullptr);
+	if (!pathResult)
+		return Result<BOOL, Error>::Err(pathResult, Error::Fs_PathResolveFailed);
+
+	// The same attribute query IsLink rests on: the final reparse point is not
+	// traversed, so a junction or directory symlink reports its own attributes.
+	InitializeObjectAttributes(&objAttr, &uniName, OBJ_CASE_INSENSITIVE, nullptr, nullptr);
+	auto queryResult = NTDLL::ZwQueryAttributesFile(&objAttr, &fileBasicInfo);
+
+	NTDLL::RtlFreeUnicodeString(&uniName);
+
+	if (!queryResult)
+	{
+		// Not there is an answer, not a failure (STATUS_OBJECT_NAME_NOT_FOUND,
+		// STATUS_OBJECT_PATH_NOT_FOUND); the caller's own call reports anything else.
+		const UINT32 status = (UINT32)queryResult.Error().Code;
+		if (status == 0xC0000034u || status == 0xC000003Au)
+			return Result<BOOL, Error>::Ok(false);
+		return Result<BOOL, Error>::Err(queryResult, Error::Fs_PathResolveFailed);
+	}
+	if (fileBasicInfo.FileAttributes == 0xFFFFFFFF)
+		return Result<BOOL, Error>::Ok(false);
+
+	return Result<BOOL, Error>::Ok((fileBasicInfo.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0);
+}
+
 Result<VOID, Error> Directory::DeleteLink(PCWCHAR path)
 {
 	OBJECT_ATTRIBUTES objAttr;

@@ -30,7 +30,6 @@
 // Every other errno (EIO, ENOTCONN, ESTALE… — the device was yanked or its
 // filesystem died) fails the listing instead of shipping the entry with zeroed
 // metadata.
-constexpr UINT32 STAT_ENOENT = 2;
 constexpr UINT32 STAT_EACCES = 13;
 
 #if defined(PLATFORM_LINUX) || defined(PLATFORM_ANDROID) || defined(PLATFORM_SOLARIS)

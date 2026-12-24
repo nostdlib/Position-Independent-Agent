@@ -48,12 +48,13 @@ This project solves that: a full C++23 codebase that compiles to position-indepe
 - **Position-Independent** - A custom LLVM pass ([pic-transform](tools/pic-transform/)) eliminates `.data`/`.rodata`/`.bss` sections at compile time, producing binaries with only a `.text` section — fully relocatable as raw shellcode, executable in RX-only memory with no writable pages required
 - **Cross-Platform** - 8 platforms (Windows, Linux, macOS, FreeBSD, Solaris, UEFI, Android, iOS) across 7 architectures (i386, x86_64, armv7a, aarch64, riscv32, riscv64, mips64) via direct syscalls
 - **TLS 1.3 + WebSocket** - Encrypted command-and-control over `wss://` using ChaCha20-Poly1305 AEAD (RFC 8446, RFC 6455)
-- **Binary Command Protocol** - 13 command types over WebSocket (identity rides the upgrade request as HTTP headers, there is no handshake command):
+- **Binary Command Protocol** - 14 command types over WebSocket (identity rides the upgrade request as HTTP headers, there is no handshake command):
   - `GetDirectoryContent` - Directory listing with metadata, sent page by page when the directory is too big for one frame
   - `GetFileContent` - File read at offset (download, chunked)
   - `GetFileChunkHash` - SHA-256 hash of file chunk
   - `PutFileContent` - File write at offset (upload, chunked)
   - `CreateDirectory` / `DeleteDirectory` - Folder create; folder delete, empty-only or recursive
+  - `DeleteFile` - File delete (a link as itself; a folder is refused)
   - `OpenShell` / `CloseShell` - Interactive shell session lifecycle (PTY on POSIX, `cmd.exe` on Windows)
   - `WriteShell` / `ReadShell` - Shell input/output by server-assigned `shellId`
   - `GetDisplays` - Display enumeration with geometry
@@ -131,7 +132,7 @@ The project is built on a clean layered abstraction that separates concerns and 
 ```
 +-------------------------------------------------------------+
 |  BEACON (Agent Layer)                                       |
-|  Command dispatcher, 13 command handlers, screen capture    |
+|  Command dispatcher, 14 command handlers, screen capture    |
 +-------------------------------------------------------------+
 |  LIB (Runtime Abstraction Layer)                            |
 |  Cryptography, TLS 1.3, HTTP, DNS, WebSocket, JPEG encoder  |
@@ -417,7 +418,7 @@ Category bit assignments:
 | Bit   | Category          | Commands owned                                                  |
 |-------|-------------------|-----------------------------------------------------------------|
 | 0     | Shell             | `OpenShell`, `CloseShell`, `ReadShell`, `WriteShell`            |
-| 1     | FileSystem        | `GetDirectoryContent`, `GetFileContent`, `GetFileChunkHash`, `PutFileContent`, `CreateDirectory`, `DeleteDirectory` |
+| 1     | FileSystem        | `GetDirectoryContent`, `GetFileContent`, `GetFileChunkHash`, `PutFileContent`, `CreateDirectory`, `DeleteDirectory`, `DeleteFile` |
 | 2     | Display           | `GetDisplays`, `GetScreenshot`                                  |
 | 3, 4  | other breeds      | `UpgradeNetFramework`, `UpgradeNative` — not this agent's; the codes are reserved in the shared table and stay 0 here |
 | —     | (core)            | `Exit` — mandatory, always available, not advertised            |
@@ -444,7 +445,7 @@ Lists all entries in a directory (excluding `.` and `..`). An empty path enumera
 
 **Paging.** `maxEntries` is clamped to 1..65536 (the C2 asks for 16384). A page stops at that entry count, at 1 MiB of entries, or after 5 seconds of reading — whichever comes first *after at least one entry*, so a slow phone (one COM round trip per object) never outruns the reply and a listing always advances. The agent keeps at most **4 listings open** — a directory handle left open would keep a removable volume from ejecting — and closes one when it ends, on CLOSE, on any read error, when a fifth listing needs its slot (the one read longest ago goes), and whenever the WebSocket session ends. There is no idle timer: the C2 sends CLOSE for every listing it stops reading. A NEXT for a cursor the agent no longer holds answers `66`. A page cut exactly at its entry limit cannot know the directory ended: a listing that fills its last page is ended by one more, empty, page. `paged_listing.h` writes the pages and `listing_cursors.h` holds the open listings (`src/platform/fs/`).
 
-**Error responses carry a detail tail.** Any filesystem command that fails responds with `UINT32 status (=1)` + `UINT32 errorCode` (8 bytes), where `errorCode` is a **platform-independent `ErrorCodes` value** — the beacon classifies its own OS error (errno / NTSTATUS / EFI status) at the failure site into a stable cause code, so consumers never need per-OS code tables: `67` = access denied (`Fs_AccessDenied`), `68` = path not found (`Fs_PathNotFound`), `69` = device/volume removed (`Fs_DeviceGone`), `88` = directory not empty (`Fs_DirectoryNotEmpty`), plus the existing failure-site codes (e.g. `59` = path too long, `66` = malformed command, `50` = open failed) when no more specific cause applies. Success responses are unchanged; older C2 parsers stop at the status word and ignore the tail. A listing that fails mid-iteration (volume removed, access revoked) is returned as an error, never as a truncated success.
+**Error responses carry a detail tail.** Any filesystem command that fails responds with `UINT32 status (=1)` + `UINT32 errorCode` (8 bytes), where `errorCode` is a **platform-independent `ErrorCodes` value** — the beacon classifies its own OS error (errno / NTSTATUS / EFI status) at the failure site into a stable cause code, so consumers never need per-OS code tables: `67` = access denied (`Fs_AccessDenied`), `68` = path not found (`Fs_PathNotFound`), `69` = device/volume removed (`Fs_DeviceGone`), `88` = directory not empty (`Fs_DirectoryNotEmpty`), `89` = the path is a directory (`Fs_IsDirectory`, a file delete aimed at a folder), plus the existing failure-site codes (e.g. `59` = path too long, `66` = malformed command, `50` = open failed) when no more specific cause applies. Success responses are unchanged; older C2 parsers stop at the status word and ignore the tail. A listing that fails mid-iteration (volume removed, access revoked) is returned as an error, never as a truncated success.
 
 `entry` layout (variable length, no padding — built by `WireListing` in `src/platform/fs/wire_listing.h`):
 
@@ -507,6 +508,13 @@ Deletes a directory — empty-only by default, or everything under it.
 - **Request**: `CHAR16[] directoryPath` (NUL-terminated) + `UINT8 flags`, bit 0 (`0x01`) = recursive
 - **Response**: `UINT32 status` + `UINT32 entriesDeleted` + `UINT32 failedEntries`. When the root itself could not be removed the status is `1` and the `UINT32 errorCode` sits between status and counts, so a partial sweep is still visible.
 - Non-recursive on a non-empty directory answers `Fs_DirectoryNotEmpty` (`88`). The recursive walk (`src/platform/fs/tree_delete.h`) never follows a link: a symlink or junction inside the tree is removed as the link itself and its target is left alone, a root that is itself a link is removed the same way, and the walk stops 16 levels down (a deeper directory is counted failed, never skipped silently). A child that cannot be removed is counted and the walk continues.
+
+### `DeleteFile` (0x10)
+
+Deletes one file. A symbolic link or junction is removed as the link itself, never as what it points at. A directory is refused with `Fs_IsDirectory` (`89`) before anything is touched — on every platform, by the agent's own check (`src/platform/fs/file_delete.h`): EFI's delete would otherwise remove a non-empty directory and report success. A missing path answers `Fs_PathNotFound`.
+
+- **Request**: `CHAR16[] filePath` (NUL-terminated)
+- **Response**: `UINT32 status`. A failure is `UINT32 status = 1` + `UINT32 errorCode`.
 
 ### `WriteShell` (0x02)
 

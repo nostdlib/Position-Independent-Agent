@@ -14,6 +14,17 @@ NOINLINE EFI_GUID MakeFsProtocolGuid()
 	return g;
 }
 
+// EFI_FILE_INFO_ID {09576E92-6D3F-11D2-8E39-00A0C969723B}
+NOINLINE EFI_GUID MakeFileInfoGuid()
+{
+	EFI_GUID g;
+	g.Data1 = 0x09576E92;
+	g.Data2 = 0x6D3F;
+	g.Data3 = 0x11D2;
+	g.Data4[0] = 0x8E; g.Data4[1] = 0x39; g.Data4[2] = 0x00; g.Data4[3] = 0xA0;
+	g.Data4[4] = 0xC9; g.Data4[5] = 0x69; g.Data4[6] = 0x72; g.Data4[7] = 0x3B;
+	return g;
+}
 EFI_FILE_PROTOCOL *GetRootDirectory()
 {
 	EFI_CONTEXT *ctx = GetEfiContext();

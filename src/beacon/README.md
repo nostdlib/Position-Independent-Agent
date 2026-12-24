@@ -28,6 +28,7 @@ Top-level application layer — connects to a relay server over WebSocket (TLS 1
 │  ├─ PutFileContent      → File::Open + Write            │   │
 │  ├─ CreateDirectory     → Directory::Create             │   │
 │  ├─ DeleteDirectory     → TreeDelete (platform layer)   │   │
+│  ├─ DeleteFile          → FileDelete (platform layer)   │   │
 │  ├─ OpenShell           → ShellManager::Open            │   │
 │  ├─ WriteShell          → Shell::Write                  │   │
 │  ├─ ReadShell           → Shell::Read                   │   │
@@ -95,6 +96,7 @@ commandHandlers[CommandType::Command_GetFileChunkHash]    = Handle_GetFileChunkH
 commandHandlers[CommandType::Command_PutFileContent]      = Handle_PutFileContentCommand;
 commandHandlers[CommandType::Command_CreateDirectory]     = Handle_CreateDirectoryCommand;
 commandHandlers[CommandType::Command_DeleteDirectory]     = Handle_DeleteDirectoryCommand;
+commandHandlers[CommandType::Command_DeleteFile]          = Handle_DeleteFileCommand;
 #endif
 #if SUPPORT_SHELL
 commandHandlers[CommandType::Command_OpenShell]  = Handle_OpenShellCommand;
@@ -108,7 +110,7 @@ commandHandlers[CommandType::Command_GetScreenshot] = Handle_GetScreenshotComman
 #endif
 ```
 
-`Exit` is the mandatory core command (identity rides the upgrade headers — there is no `Hello`). Each other group is compiled in only when its `SUPPORT_<CATEGORY>` macro is set (default `1`); compiled-out commands answer with `StatusUnknownCommand`. Opcodes 11 and 12 (`0x0B`/`0x0C`) belong to other agent breeds and stay empty in the table, so this agent's commands continue at `0x0D`.
+`Exit` is the mandatory core command (identity rides the upgrade headers — there is no `Hello`). Each other group is compiled in only when its `SUPPORT_<CATEGORY>` macro is set (default `1`); compiled-out commands answer with `StatusUnknownCommand`. Opcodes 11 and 12 (`0x0B`/`0x0C`) belong to other agent breeds and stay empty in the table, so this agent's commands continue at `0x0D` through `0x10`.
 
 ### Command: GetScreenshot
 

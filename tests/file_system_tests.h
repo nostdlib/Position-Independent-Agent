@@ -3,6 +3,7 @@
 #include "lib/runtime.h"
 #include "tests.h"
 #include "platform/fs/tree_delete.h"
+#include "platform/fs/file_delete.h"
 #if defined(PLATFORM_LINUX) && defined(ARCHITECTURE_X86_64)
 #include "platform/kernel/linux/syscall.h"
 #include "platform/kernel/linux/system.h"
@@ -55,6 +56,8 @@ public:
 		RunTest(allPassed, &TestTreeDeleteLinks, "Tree delete never follows a link");
 		RunTest(allPassed, &TestTreeDeleteDepthCap, "Tree delete stops at the depth cap");
 		RunTest(allPassed, &TestTreeDeleteActions, "Tree delete: the per-entry decision (links, unverified directories, the cap)");
+		RunTest(allPassed, &TestDirectoryExists, "Directory exists: directory, file, missing path, link");
+		RunTest(allPassed, &TestFileDelete, "File delete: file, directory refused, missing path, link");
 		RunTest(allPassed, &TestCleanup, "Cleanup files and directories");
 
 		if (allPassed)
@@ -1922,6 +1925,80 @@ private:
 		if (TreeDelete::ActionFor(plainDir, true, true, 0) != TreeDelete::TreeEntryAction::DeleteLink) { LOG_ERROR("a directory the link check calls a link must go as a link"); ok = false; }
 		if (TreeDelete::ActionFor(link, true, false, 0) != TreeDelete::TreeEntryAction::DeleteLink) { LOG_ERROR("a flagged link is removed as a link whatever the check says"); ok = false; }
 		if (TreeDelete::ActionFor(file, false, false, 0) != TreeDelete::TreeEntryAction::DeleteFile) { LOG_ERROR("a plain file is deleted as a file"); ok = false; }
+		return ok;
+	}
+
+	static BOOL TestDirectoryExists()
+	{
+		// exists_dir/{file.txt}: the directory answers TRUE, the file FALSE, a path
+		// that is not there FALSE (an answer, not an error), a link to the directory
+		// FALSE — it is a link, and IsLink says so.
+		if (!MkDir(L"exists_dir") || !WriteTestFile(L"exists_dir\\file.txt", "x"))
+		{
+			LOG_ERROR("exists fixture");
+			return false;
+		}
+		BOOL ok = true;
+		WCHAR path[160];
+		BuildTestPath(L"exists_dir", Span<WCHAR>(path));
+		auto directory = Directory::Exists(path);
+		if (!directory || !directory.Value()) { LOG_ERROR("a directory did not answer exists"); ok = false; }
+
+		BuildTestPath(L"exists_dir\\file.txt", Span<WCHAR>(path));
+		directory = Directory::Exists(path);
+		if (!directory || directory.Value()) { LOG_ERROR("a file answered exists as a directory"); ok = false; }
+
+		BuildTestPath(L"exists_dir\\nope", Span<WCHAR>(path));
+		directory = Directory::Exists(path);
+		if (!directory || directory.Value()) { LOG_ERROR("a missing path did not answer as not-a-directory"); ok = false; }
+
+#if defined(PLATFORM_LINUX) && defined(TEST_HAS_DIR_SYSCALLS)
+		(void)System::Call(TEST_SYS_SYMLINKAT, (USIZE)"exists_dir", (USIZE)-100, (USIZE)"test_io_root/exists_link");
+		BuildTestPath(L"exists_link", Span<WCHAR>(path));
+		directory = Directory::Exists(path);
+		if (!directory || directory.Value()) { LOG_ERROR("a link to a directory answered exists as a directory"); ok = false; }
+		if (!RmFile(L"exists_link")) ok = false;
+#endif
+		if (!RmFile(L"exists_dir\\file.txt") || !RmDir(L"exists_dir")) ok = false;
+		return ok;
+	}
+
+	static BOOL TestFileDelete()
+	{
+		// del_dir/{gone.txt, keeper.txt}: a file goes; a directory is refused before
+		// anything is touched — EFI's delete would remove a non-empty directory and
+		// report success, so every platform refuses the same way, by the beacon's own
+		// check; a missing path fails; a link goes as itself.
+		if (!MkDir(L"del_dir") || !WriteTestFile(L"del_dir\\gone.txt", "bye") || !WriteTestFile(L"del_dir\\keeper.txt", "stay"))
+		{
+			LOG_ERROR("file delete fixture");
+			return false;
+		}
+		WCHAR path[160];
+		BuildTestPath(L"del_dir\\gone.txt", Span<WCHAR>(path));
+		if (!FileDelete::Delete(path) || PathExists(L"del_dir\\gone.txt")) { LOG_ERROR("file delete left the file"); return false; }
+
+		BuildTestPath(L"del_dir", Span<WCHAR>(path));
+		auto refused = FileDelete::Delete(path);
+		if (refused) { LOG_ERROR("file delete removed a directory"); return false; }
+		if (refused.Error().RootPlatform() != Error::PlatformKind::Runtime || refused.Error().RootCode() != Error::Fs_IsDirectory)
+		{
+			LOG_ERROR("directory refusal lost its cause: %e", refused.Error());
+			return false;
+		}
+		if (!PathExists(L"del_dir") || !PathExists(L"del_dir\\keeper.txt")) { LOG_ERROR("the directory refusal touched the directory"); return false; }
+
+		BuildTestPath(L"del_dir\\nope.txt", Span<WCHAR>(path));
+		if (FileDelete::Delete(path)) { LOG_ERROR("a missing file deleted"); return false; }
+
+		BOOL ok = true;
+#if defined(PLATFORM_LINUX) && defined(TEST_HAS_DIR_SYSCALLS)
+		(void)System::Call(TEST_SYS_SYMLINKAT, (USIZE)"keeper.txt", (USIZE)-100, (USIZE)"test_io_root/del_dir/lnk");
+		BuildTestPath(L"del_dir\\lnk", Span<WCHAR>(path));
+		if (!FileDelete::Delete(path) || PathExists(L"del_dir\\lnk")) { LOG_ERROR("file symlink delete failed"); ok = false; }
+		if (!PathExists(L"del_dir\\keeper.txt")) { LOG_ERROR("deleting a file symlink removed its target"); ok = false; }
+#endif
+		if (!RmFile(L"del_dir\\keeper.txt") || !RmDir(L"del_dir")) ok = false;
 		return ok;
 	}
 
