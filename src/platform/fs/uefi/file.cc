@@ -12,26 +12,30 @@
 // Helper: Query file size via EFI_FILE_INFO
 // =============================================================================
 
-static NOINLINE UINT64 QueryFileSize(EFI_FILE_PROTOCOL &fp)
+static NOINLINE BOOL QueryFileSize(EFI_FILE_PROTOCOL &fp, UINT64 &size)
 {
+	size = 0;
 	EFI_GUID fileInfoId = MakeFileInfoGuid();
 	USIZE infoSize = 0;
 	fp.GetInfo(&fp, &fileInfoId, &infoSize, nullptr);
 	if (infoSize == 0)
-		return 0;
+		return false;
 
 	EFI_CONTEXT *ctx = GetEfiContext();
 	EFI_BOOT_SERVICES *bs = ctx->SystemTable->BootServices;
 
-	UINT64 size = 0;
+	BOOL known = false;
 	EFI_FILE_INFO *fileInfo = nullptr;
 	if (!EFI_ERROR_CHECK(bs->AllocatePool(EfiLoaderData, infoSize, (PVOID *)&fileInfo)))
 	{
 		if (!EFI_ERROR_CHECK(fp.GetInfo(&fp, &fileInfoId, &infoSize, fileInfo)))
+		{
 			size = fileInfo->FileSize;
+			known = true;
+		}
 		bs->FreePool(fileInfo);
 	}
-	return size;
+	return known;
 }
 
 // =============================================================================
@@ -120,12 +124,18 @@ Result<File, Error> File::Open(PCWCHAR path, INT32 flags)
 	}
 
 	// Query file size before constructing the File (keeps the constructor trivial)
-	UINT64 size = QueryFileSize(*handle);
+	UINT64 size = 0;
+	const BOOL sizeKnown = QueryFileSize(*handle, size);
 
-	// EFI has no append mode: an append handle starts positioned at the end
-	// (after any truncation, so append+truncate still starts at 0).
-	if (flags & File::ModeAppend)
-		handle->SetPosition(handle, size);
+	// EFI has no append mode: an append handle is positioned at the end by hand
+	// (after any truncation, so append+truncate still starts at 0). A size that
+	// could not be read, or a positioning that failed, must not leave the handle
+	// at 0 — the next write would overwrite the file's head — so the open fails.
+	if (flags & File::ModeAppend && (!sizeKnown || EFI_ERROR_CHECK(handle->SetPosition(handle, size))))
+	{
+		handle->Close(handle);
+		return Result<File, Error>::Err(Error::Fs_OpenFailed);
+	}
 
 	return Result<File, Error>::Ok(File((PVOID)handle, size));
 }

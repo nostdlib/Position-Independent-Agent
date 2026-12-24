@@ -51,8 +51,10 @@ struct FileWriteRequest
 	 * @param length Payload bytes.
 	 * @return The request fields, or Error::Command_Invalid when the frame is
 	 *         truncated, carries an empty path or no terminator, names a mode
-	 *         without Write or Append, declares a size that differs from the data
-	 *         present, or exceeds FILE_COMMAND_MAX_CHUNK_SIZE.
+	 *         without Write or Append, truncates at a non-zero offset (the
+	 *         truncate would land before a seek that can still fail, leaving an
+	 *         emptied file — chunk 0 truncates at offset 0), declares a size that
+	 *         differs from the data present, or exceeds FILE_COMMAND_MAX_CHUNK_SIZE.
 	 */
 	[[nodiscard]] static Result<FileWriteRequest, Error> Parse(const UINT8 *payload, USIZE length)
 	{
@@ -65,6 +67,8 @@ struct FileWriteRequest
 		const UINT8 modeByte = payload[2 * sizeof(UINT64)];
 		request.Mode = static_cast<INT32>(modeByte) & ModeMask;
 		if ((request.Mode & (File::ModeWrite | File::ModeAppend)) == 0)
+			return Result<FileWriteRequest, Error>::Err(Error(Error::Command_Invalid));
+		if ((request.Mode & File::ModeTruncate) != 0 && request.Offset != 0)
 			return Result<FileWriteRequest, Error>::Err(Error(Error::Command_Invalid));
 
 		// The path ends at the first all-zero CHAR16 unit; the data follows it.

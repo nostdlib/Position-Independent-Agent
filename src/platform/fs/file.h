@@ -46,8 +46,11 @@ public:
 	 * directory listing), and an open carrying none of the
 	 * write/create/truncate flags shares the file with other writers.
 	 * ModeAppend lands every write at the end on every platform (POSIX O_APPEND; a
-	 * Windows handle then holds FILE_APPEND_DATA without FILE_WRITE_DATA, since NT
-	 * only appends for that shape; UEFI has no append mode and seeks to the end).
+	 * Windows handle then holds FILE_APPEND_DATA without FILE_WRITE_DATA — asked for
+	 * as the specific rights, since the generic write mask expands to both and NT
+	 * only appends for the append-only shape; UEFI has no append mode, seeks to the
+	 * end, and fails the open when the end cannot be found rather than write over
+	 * the file's head).
 	 * The returned File owns the handle and closes it on destruction (RAII).
 	 * @param path Null-terminated wide string file path.
 	 * @param flags Bitmask of ModeRead, ModeWrite, ModeAppend, ModeCreate, ModeTruncate, ModeBinary.

@@ -8,7 +8,13 @@
  *
  *          Invariants, in order:
  *            1. A root that is itself a link is removed as the link; its target
- *               is never walked, whatever the mode.
+ *               is never walked, whatever the mode. A trailing separator is
+ *               dropped from the root first: POSIX resolves `link/` as the
+ *               target whatever no-follow flag the stat carries.
+ *            1b. A POSIX entry whose name holds a literal backslash is left in
+ *               place and counted failed — the platform layer normalizes that
+ *               character into a separator, so acting on the name would reach a
+ *               different entry.
  *            2. Non-recursive is the empty-directory delete — emptiness is
  *               verified by listing first (DeleteEmpty): EFI's delete removes a
  *               non-empty directory and reports success, where rmdir and
@@ -85,7 +91,10 @@ public:
 
 	/**
 	 * @brief Deletes a directory: empty-only, or with everything under it.
-	 * @param path Null-terminated wide path of the directory.
+	 * @param path Null-terminated wide path of the directory. A trailing separator
+	 *        is dropped first: POSIX resolves `link/` as the link's TARGET whatever
+	 *        no-follow flag the stat carries, so the untrimmed path would pass the
+	 *        link check and walk into the target's tree.
 	 * @param recursive TRUE removes the whole tree; FALSE is the plain empty-directory delete.
 	 * @param stats Receives what was removed — on failure too, so the caller can
 	 *        report partial progress.
@@ -97,12 +106,25 @@ public:
 		stats.EntriesDeleted = 0;
 		stats.Failed = 0;
 
-		Result<BOOL, Error> link = Directory::IsLink(path);
+		// One buffer serves the whole call: the trimmed root here, every child path below.
+		WCHAR root[PathUnits];
+		USIZE rootLength = StringUtils::Length(path);
+		// Both separators: the platform layer normalizes either into the platform's
+		// own, so a trailing one of either kind would reach the stat as "link/".
+		// A bare "/" (or a drive root) keeps its one separator.
+		while (rootLength > 1 && (path[rootLength - 1] == (WCHAR)'/' || path[rootLength - 1] == (WCHAR)'\\'))
+			rootLength--;
+		if (rootLength == 0 || rootLength >= PathUnits)
+			return Result<VOID, Error>::Err(Error::Fs_DeleteDirFailed);
+		Memory::Copy(root, path, rootLength * sizeof(WCHAR));
+		root[rootLength] = (WCHAR)0;
+
+		Result<BOOL, Error> link = Directory::IsLink(root);
 		if (!link)
 			return Result<VOID, Error>::Err(link.Error(), Error::Fs_DeleteDirFailed);
 		if (link.Value())
 		{
-			Result<VOID, Error> removed = Directory::DeleteLink(path);
+			Result<VOID, Error> removed = Directory::DeleteLink(root);
 			if (!removed)
 				return Result<VOID, Error>::Err(removed.Error(), Error::Fs_DeleteDirFailed);
 			stats.EntriesDeleted = 1;
@@ -110,15 +132,10 @@ public:
 		}
 
 		if (!recursive)
-			return DeleteEmpty(path);
+			return DeleteEmpty(root);
 
 		// The walk builds every child path in this one buffer: a level appends
 		// its entry's name in place and restores the parent's terminator on return.
-		WCHAR root[PathUnits];
-		USIZE rootLength = StringUtils::Length(path);
-		if (rootLength >= PathUnits)
-			return Result<VOID, Error>::Err(Error::Fs_DeleteDirFailed);
-		Memory::Copy(root, path, (rootLength + 1) * sizeof(WCHAR));
 		return DeleteTree(root, rootLength, 0, stats);
 	}
 
@@ -127,6 +144,23 @@ private:
 	static constexpr BOOL IsEndOfListing(const Error &error)
 	{
 		return error.Platform == Error::PlatformKind::Runtime && error.Code == Error::Fs_NoMoreEntries;
+	}
+
+	/// A POSIX name may hold a literal backslash — a legal filename character there —
+	/// and every platform call the walk makes normalizes it into a separator, so the
+	/// child path would name a different entry. Such an entry is left in place and
+	/// counted. Windows and UEFI names cannot hold one.
+	static constexpr BOOL NameEscapesNormalization(PCWCHAR name)
+	{
+#if defined(PLATFORM_WINDOWS) || defined(PLATFORM_UEFI)
+		(void)name;
+		return false;
+#else
+		for (USIZE i = 0; name[i] != 0; i++)
+			if (name[i] == (WCHAR)'\\')
+				return true;
+		return false;
+#endif
 	}
 
 	/// Removes a directory only when it is empty — verified by listing it first:
@@ -191,6 +225,13 @@ private:
 			const DirectoryEntry &entry = iterator.Get();
 			if (PagedListing::IsDotEntry(entry))
 				continue;
+
+			// A name the platform layer would rewrite names another entry: left in place and counted.
+			if (NameEscapesNormalization(entry.Name))
+			{
+				stats.Failed++;
+				continue;
+			}
 
 			// A name that does not fit is left in place and counted.
 			if (Path::Combine(Span<const WCHAR>(path, length),

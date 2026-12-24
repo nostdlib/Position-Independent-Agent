@@ -40,15 +40,20 @@ Result<File, Error> File::Open(PCWCHAR path, INT32 flags)
 	// 1. Map Access Flags
 	if (flags & File::ModeRead)
 		dwDesiredAccess |= GENERIC_READ;
-	if (flags & File::ModeWrite)
-	{
-		// NT appends only while the handle has FILE_APPEND_DATA WITHOUT FILE_WRITE_DATA;
-		// with both, writes land at the file pointer — 0 after open — and an
-		// "append" overwrites the file's head. An append handle drops the data bit.
-		dwDesiredAccess |= (flags & File::ModeAppend) ? (GENERIC_WRITE & ~FILE_WRITE_DATA) : GENERIC_WRITE;
-	}
 	if (flags & File::ModeAppend)
-		dwDesiredAccess |= FILE_APPEND_DATA;
+	{
+		// NT appends only while the handle holds FILE_APPEND_DATA WITHOUT
+		// FILE_WRITE_DATA: with both, a write lands at the file pointer — 0 after
+		// open — and an "append" overwrites the file's head. GENERIC_WRITE is the
+		// generic mask, which the kernel expands to BOTH bits, so masking a
+		// specific bit off it removes nothing; an append handle asks for the
+		// specific append rights instead.
+		dwDesiredAccess |= FILE_APPEND_DATA | FILE_WRITE_ATTRIBUTES | FILE_WRITE_EA | SYNCHRONIZE | READ_CONTROL;
+	}
+	else if (flags & File::ModeWrite)
+	{
+		dwDesiredAccess |= GENERIC_WRITE;
+	}
 
 	// 2. Map Creation/Truncation Flags
 	if (flags & File::ModeCreate)

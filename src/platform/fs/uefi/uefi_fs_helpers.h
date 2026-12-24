@@ -40,3 +40,15 @@ EFI_FILE_PROTOCOL *GetRootDirectory();
  * @return File protocol handle, or nullptr on failure
  */
 EFI_FILE_PROTOCOL *OpenFileFromRoot(EFI_FILE_PROTOCOL *root, PCWCHAR path, UINT64 mode, UINT64 attributes);
+
+/**
+ * @brief Whether an open handle is a directory, read off its EFI_FILE_INFO attributes
+ * @details Open takes a file path as readily as a directory's, so the open itself
+ *          decides nothing — the attribute does (a zero-byte file handed to Read
+ *          even answers a clean end, which an unwary caller would read as an empty
+ *          directory).
+ * @param handle An open file protocol handle.
+ * @param isDirectory Receives TRUE for a directory, FALSE for anything else.
+ * @return EFI_SUCCESS, or the query's own failure — a failed query decides nothing.
+ */
+EFI_STATUS QueryIsDirectory(EFI_FILE_PROTOCOL *handle, BOOL *isDirectory);

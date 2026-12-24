@@ -25,6 +25,31 @@ NOINLINE EFI_GUID MakeFileInfoGuid()
 	g.Data4[4] = 0xC9; g.Data4[5] = 0x69; g.Data4[6] = 0x72; g.Data4[7] = 0x3B;
 	return g;
 }
+
+EFI_STATUS QueryIsDirectory(EFI_FILE_PROTOCOL *handle, BOOL *isDirectory)
+{
+	*isDirectory = false;
+
+	// The sizing call answers EFI_BUFFER_TOO_SMALL by design and names the size.
+	EFI_GUID fileInfoId = MakeFileInfoGuid();
+	USIZE infoSize = 0;
+	handle->GetInfo(handle, &fileInfoId, &infoSize, nullptr);
+	if (infoSize == 0)
+		return EFI_INVALID_PARAMETER;
+
+	EFI_CONTEXT *ctx = GetEfiContext();
+	EFI_BOOT_SERVICES *bs = ctx->SystemTable->BootServices;
+	EFI_FILE_INFO *fileInfo = nullptr;
+	EFI_STATUS status = bs->AllocatePool(EfiLoaderData, infoSize, (PVOID *)&fileInfo);
+	if (EFI_ERROR_CHECK(status))
+		return status;
+
+	status = handle->GetInfo(handle, &fileInfoId, &infoSize, fileInfo);
+	if (!EFI_ERROR_CHECK(status))
+		*isDirectory = (fileInfo->Attribute & EFI_FILE_DIRECTORY) != 0;
+	bs->FreePool(fileInfo);
+	return status;
+}
 EFI_FILE_PROTOCOL *GetRootDirectory()
 {
 	EFI_CONTEXT *ctx = GetEfiContext();

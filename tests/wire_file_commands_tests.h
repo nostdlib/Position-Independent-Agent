@@ -62,18 +62,28 @@ private:
 	{
 		UINT8 buffer[128];
 		const UINT8 data[4] = {0x10, 0x20, 0x30, 0x40};
-		const USIZE length = BuildWrite(buffer, 0, 4, 0x1000, (UINT8)(File::ModeCreate | File::ModeWrite | File::ModeTruncate), "a.txt", Span<const UINT8>(data, 4));
+		// A later chunk of an upload: create|write at a running offset, no truncate.
+		const USIZE length = BuildWrite(buffer, 0, 4, 0x1000, (UINT8)(File::ModeCreate | File::ModeWrite), "a.txt", Span<const UINT8>(data, 4));
 
 		auto parsed = FileWriteRequest::Parse(buffer, length);
 		if (!parsed) { LOG_ERROR("valid frame rejected: %e", parsed.Error()); return false; }
 		const FileWriteRequest r = parsed.Value();
 		if (r.Size != 4 || r.Offset != 0x1000) { LOG_ERROR("size/offset mismatch: %llu %llu", r.Size, r.Offset); return false; }
-		if (r.Mode != (File::ModeCreate | File::ModeWrite | File::ModeTruncate)) { LOG_ERROR("mode mismatch: %d", r.Mode); return false; }
+		if (r.Mode != (File::ModeCreate | File::ModeWrite)) { LOG_ERROR("mode mismatch: %d", r.Mode); return false; }
 		if (r.PathOffset != 17) { LOG_ERROR("path offset %u", (UINT32)r.PathOffset); return false; }
 		// "a.txt" is 5 units + terminator = 12 bytes, so the data starts at 29.
 		if (r.DataOffset != 29 || r.DataLength != 4) { LOG_ERROR("data offset %u length %u", (UINT32)r.DataOffset, (UINT32)r.DataLength); return false; }
 		for (USIZE i = 0; i < 4; i++)
 			if (buffer[r.DataOffset + i] != data[i]) { LOG_ERROR("data byte %u differs", (UINT32)i); return false; }
+
+		// The first chunk: create|write|truncate at offset 0 — the only place a truncate is valid.
+		const USIZE first = BuildWrite(buffer, 0, 4, 0, (UINT8)(File::ModeCreate | File::ModeWrite | File::ModeTruncate), "a.txt", Span<const UINT8>(data, 4));
+		auto firstParsed = FileWriteRequest::Parse(buffer, first);
+		if (!firstParsed || firstParsed.Value().Mode != (File::ModeCreate | File::ModeWrite | File::ModeTruncate))
+		{
+			LOG_ERROR("the truncating first chunk rejected: %e", firstParsed.Error());
+			return false;
+		}
 
 		// A zero-length chunk is the empty-file creation and must parse.
 		const USIZE empty = BuildWrite(buffer, 0, 0, 0, (UINT8)(File::ModeCreate | File::ModeWrite), "empty.bin", Span<const UINT8>());
@@ -135,6 +145,13 @@ private:
 		if (FileWriteRequest::Parse(buffer, length)) { LOG_ERROR("zero mode accepted"); return false; }
 		length = BuildWrite(buffer, 0, 4, 0, (UINT8)File::ModeRead, "f.txt", Span<const UINT8>(data, 4));
 		if (FileWriteRequest::Parse(buffer, length)) { LOG_ERROR("read-only mode accepted"); return false; }
+
+		// A truncate at a non-zero offset would empty the file before a seek that
+		// can still fail: malformed, whatever else the mode carries.
+		length = BuildWrite(buffer, 0, 4, 0x1000, (UINT8)(File::ModeCreate | File::ModeWrite | File::ModeTruncate), "f.txt", Span<const UINT8>(data, 4));
+		if (FileWriteRequest::Parse(buffer, length)) { LOG_ERROR("truncate at a non-zero offset accepted"); return false; }
+		length = BuildWrite(buffer, 0, 4, 1, (UINT8)(File::ModeWrite | File::ModeAppend | File::ModeTruncate), "f.txt", Span<const UINT8>(data, 4));
+		if (FileWriteRequest::Parse(buffer, length)) { LOG_ERROR("append+truncate at a non-zero offset accepted"); return false; }
 		return true;
 	}
 

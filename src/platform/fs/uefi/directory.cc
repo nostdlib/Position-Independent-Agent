@@ -74,38 +74,19 @@ Result<BOOL, Error> Directory::Exists(PCWCHAR path)
 		return Result<BOOL, Error>::Err(Error::Fs_PathResolveFailed);
 
 	// Open takes a file path as readily as a directory's, so the open decides
-	// nothing — the attribute query below does. Nothing to open is an answer, not
-	// a failure: a caller that goes on to act on the path hears the real error.
+	// nothing — the attribute does. Nothing to open is an answer, not a failure: a
+	// caller that goes on to act on the path hears the real error. A query that
+	// fails is NOT "not a directory": the caller must not go on to delete.
 	EFI_FILE_PROTOCOL *handle = OpenFileFromRoot(root, path, EFI_FILE_MODE_READ, 0);
 	root->Close(root);
 	if (handle == nullptr)
 		return Result<BOOL, Error>::Ok(false);
 
-	// The sizing call answers EFI_BUFFER_TOO_SMALL by design and names the size
-	// (the QueryFileSize idiom); a size of 0 means the query itself is broken.
-	EFI_GUID fileInfoId = MakeFileInfoGuid();
-	USIZE infoSize = 0;
-	handle->GetInfo(handle, &fileInfoId, &infoSize, nullptr);
-	if (infoSize == 0)
-	{
-		handle->Close(handle);
-		return Result<BOOL, Error>::Err(Error::Fs_PathResolveFailed);
-	}
-
-	EFI_CONTEXT *ctx = GetEfiContext();
-	EFI_BOOT_SERVICES *bs = ctx->SystemTable->BootServices;
-	EFI_FILE_INFO *fileInfo = nullptr;
-	if (EFI_ERROR_CHECK(bs->AllocatePool(EfiLoaderData, infoSize, (PVOID *)&fileInfo)))
-	{
-		handle->Close(handle);
-		return Result<BOOL, Error>::Err(Error::Fs_PathResolveFailed);
-	}
-
 	BOOL isDirectory = false;
-	if (!EFI_ERROR_CHECK(handle->GetInfo(handle, &fileInfoId, &infoSize, fileInfo)))
-		isDirectory = (fileInfo->Attribute & EFI_FILE_DIRECTORY) != 0;
-	bs->FreePool(fileInfo);
+	EFI_STATUS status = QueryIsDirectory(handle, &isDirectory);
 	handle->Close(handle);
+	if (EFI_ERROR_CHECK(status))
+		return Result<BOOL, Error>::Err(Error::Uefi((UINT32)status), Error::Fs_PathResolveFailed);
 	return Result<BOOL, Error>::Ok(isDirectory);
 }
 

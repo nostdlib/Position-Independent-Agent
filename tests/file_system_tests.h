@@ -58,6 +58,10 @@ public:
 		RunTest(allPassed, &TestTreeDeleteActions, "Tree delete: the per-entry decision (links, unverified directories, the cap)");
 		RunTest(allPassed, &TestDirectoryExists, "Directory exists: directory, file, missing path, link");
 		RunTest(allPassed, &TestFileDelete, "File delete: file, directory refused, missing path, link");
+		RunTest(allPassed, &TestAppendWritesAtEnd, "Append lands at the end of the file");
+		RunTest(allPassed, &TestIteratorRefusesAFile, "Directory iterator refuses a file path");
+		RunTest(allPassed, &TestTreeDeleteTrailingSeparator, "Tree delete drops a trailing separator before the link check");
+		RunTest(allPassed, &TestTreeDeleteBackslashName, "Tree delete leaves a POSIX name holding a backslash in place");
 		RunTest(allPassed, &TestCleanup, "Cleanup files and directories");
 
 		if (allPassed)
@@ -2000,6 +2004,109 @@ private:
 #endif
 		if (!RmFile(L"del_dir\\keeper.txt") || !RmDir(L"del_dir")) ok = false;
 		return ok;
+	}
+
+	static BOOL TestAppendWritesAtEnd()
+	{
+		// "abc" then an appended "d" reads back "abcd" on every platform: the append
+		// handle must land at the end — NT writes at the file pointer (0 after open)
+		// unless the handle is append-only, and EFI has no append mode at all (the
+		// handle is positioned by hand, and a positioning that cannot be done fails
+		// the open rather than overwrite the head).
+		if (!WriteTestFile(L"append.bin", "abc")) { LOG_ERROR("append fixture"); return false; }
+		auto appending = OpenTestFile(L"append.bin", File::ModeWrite | File::ModeAppend);
+		if (!appending) { LOG_ERROR("append open failed: %e", appending.Error()); return false; }
+		auto written = appending.Value().Write(Span<const UINT8>((const UINT8 *)"d", 1));
+		appending.Value().Close();
+		if (!written || written.Value() != 1) { LOG_ERROR("append write failed"); return false; }
+
+		auto reading = OpenTestFile(L"append.bin", File::ModeRead);
+		if (!reading) { LOG_ERROR("append read-open failed"); return false; }
+		CHAR buffer[8] = {};
+		auto read = reading.Value().Read(Span<UINT8>((UINT8 *)buffer, sizeof(buffer)));
+		reading.Value().Close();
+		if (!read || read.Value() != 4 || buffer[0] != 'a' || buffer[1] != 'b' || buffer[2] != 'c' || buffer[3] != 'd')
+		{
+			LOG_ERROR("append did not land at the end");
+			return false;
+		}
+		return RmFile(L"append.bin");
+	}
+
+	static BOOL TestIteratorRefusesAFile()
+	{
+		// A file path is not a directory, whatever Open takes: iterating one must
+		// fail, never read as empty — FAT under OVMF hands a zero-byte file to Read
+		// as a clean end, which an empty-only delete would have taken for an empty
+		// directory and then removed.
+		if (!CreateEmptyFile(L"iter_file.bin")) return false;
+		WCHAR path[128];
+		BuildTestPath(L"iter_file.bin", Span<WCHAR>(path));
+		auto created = DirectoryIterator::Create(path);
+		if (created) { created.Value().Close(); LOG_ERROR("iterating a file succeeded"); return false; }
+
+		TreeDeleteStats stats = {0, 0};
+		if (TreeDelete::Delete(path, false, stats)) { LOG_ERROR("an empty-only delete removed a file as a directory"); return false; }
+		if (!PathExists(L"iter_file.bin")) { LOG_ERROR("the file did not survive the directory delete"); return false; }
+		return RmFile(L"iter_file.bin");
+	}
+
+	static BOOL TestTreeDeleteTrailingSeparator()
+	{
+		// A root path that ends in a separator names the directory all the same;
+		// the separator is dropped before the link check, because POSIX resolves
+		// "link/" as the link's TARGET whatever no-follow flag the stat carries.
+		if (!MkDir(L"trail_dir")) return false;
+		WCHAR path[160];
+		BuildTestPath(L"trail_dir\\", Span<WCHAR>(path));
+		TreeDeleteStats stats = {0, 0};
+		if (!TreeDelete::Delete(path, false, stats) || PathExists(L"trail_dir")) { LOG_ERROR("empty-only delete with a trailing separator failed"); return false; }
+
+#if defined(PLATFORM_LINUX) && defined(TEST_HAS_DIR_SYSCALLS)
+		// trail_target/keeper.txt must survive: "trail_link/" is the LINK, not the target.
+		if (!MkDir(L"trail_target") || !WriteTestFile(L"trail_target\\keeper.txt", "keep")) { LOG_ERROR("trailing-separator link fixture"); return false; }
+		(void)System::Call(TEST_SYS_SYMLINKAT, (USIZE)"trail_target", (USIZE)-100, (USIZE)"test_io_root/trail_link");
+		BuildTestPath(L"trail_link/", Span<WCHAR>(path)); // the literal POSIX separator
+		stats = {0, 0};
+		if (!TreeDelete::Delete(path, true, stats) || stats.EntriesDeleted != 1) { LOG_ERROR("a symlink root with a trailing separator was not removed as a link"); return false; }
+		if (PathExists(L"trail_link")) { LOG_ERROR("the symlink root is still there"); return false; }
+		if (!PathExists(L"trail_target\\keeper.txt")) { LOG_ERROR("the trailing separator led the walk into the link target"); return false; }
+		if (!RmFile(L"trail_target\\keeper.txt") || !RmDir(L"trail_target")) return false;
+#endif
+		return true;
+	}
+
+	static BOOL TestTreeDeleteBackslashName()
+	{
+#if defined(PLATFORM_LINUX) && defined(TEST_HAS_DIR_SYSCALLS)
+		// bs_dir/{decoy.txt, a/b.txt, "a\b.txt"}: the last name holds a literal
+		// backslash — legal on POSIX — and every platform call normalizes it into a
+		// separator, so acting on it would reach a/b.txt instead. The walk leaves it
+		// in place and counts it; the others go; the root, still holding it, stays.
+		if (!MkDir(L"bs_dir") || !MkDir(L"bs_dir\\a") || !WriteTestFile(L"bs_dir\\decoy.txt", "x") || !WriteTestFile(L"bs_dir\\a\\b.txt", "y"))
+		{
+			LOG_ERROR("backslash fixture");
+			return false;
+		}
+		SSIZE fd = System::Call(SYS_OPENAT, (USIZE)-100, (USIZE)"test_io_root/bs_dir/a\\b.txt", O_WRONLY | O_CREAT | O_TRUNC, 0600);
+		if (fd < 0) { LOG_ERROR("cannot create a backslash name: %d", (INT32)fd); return false; }
+		(void)System::Call(SYS_CLOSE, (USIZE)fd);
+
+		WCHAR path[160];
+		BuildTestPath(L"bs_dir", Span<WCHAR>(path));
+		TreeDeleteStats stats = {0, 0};
+		if (TreeDelete::Delete(path, true, stats)) { LOG_ERROR("the walk reported success while one entry is unreachable"); return false; }
+		if (stats.EntriesDeleted != 3 || stats.Failed != 1) { LOG_ERROR("backslash counts: %u deleted, %u failed", stats.EntriesDeleted, stats.Failed); return false; }
+		if (PathExists(L"bs_dir\\decoy.txt") || PathExists(L"bs_dir\\a")) { LOG_ERROR("the reachable entries were left behind"); return false; }
+
+		fd = System::Call(SYS_OPENAT, (USIZE)-100, (USIZE)"test_io_root/bs_dir/a\\b.txt", O_RDONLY, 0);
+		if (fd < 0) { LOG_ERROR("the backslash-named file did not survive"); return false; }
+		(void)System::Call(SYS_CLOSE, (USIZE)fd);
+		(void)System::Call(TEST_SYS_UNLINKAT, (USIZE)-100, (USIZE)"test_io_root/bs_dir/a\\b.txt", (USIZE)0);
+		return RmDir(L"bs_dir");
+#else
+		return true;
+#endif
 	}
 
 	static BOOL TestCleanup()
