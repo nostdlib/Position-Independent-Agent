@@ -85,7 +85,7 @@ Additionally, Solaris 64-bit processes get `SIGSYS` on `getdents64` — the code
 
 ### RISC-V / QEMU Workaround
 
-When running under QEMU user-mode emulation, `O_DIRECTORY` (0x4000 on ARM/RISC-V) is not translated to the host's value. On an x86_64 host, 0x4000 is `O_DIRECT`, causing `openat` to fail. The fix: omit `O_DIRECTORY` for RISC-V and let `getdents64` return `ENOTDIR` for non-directories instead.
+When running under QEMU user-mode emulation, `O_DIRECTORY` (0x4000 on ARM/RISC-V) is not translated to the host's value. On an x86_64 host, 0x4000 is `O_DIRECT`, causing `openat` to fail. The fix: omit `O_DIRECTORY` on RISC-V (Linux, Android and FreeBSD alike — the open then takes a file as readily as a directory) and verify the handle instead: `FdIsDirectory` (`posix_stat.h`) stats the descriptor — statx with `AT_EMPTY_PATH` on riscv32, `fstatat` on riscv64, `fstat` on FreeBSD — and a non-directory answers the `ENOTDIR` the flag would have, at the open rather than as a later read error from `getdents`. A check that itself fails keeps the handle, as before: `getdents` still refuses a file.
 
 ### Windows Drive Enumeration
 

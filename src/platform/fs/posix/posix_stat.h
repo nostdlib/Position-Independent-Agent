@@ -58,6 +58,21 @@ constexpr UINT32 STAT_S_IFLNK = 0xA000;
 /// layer answers with a value instead of an error.
 constexpr UINT32 STAT_ENOENT = 2;
 
+/// ENOTDIR — 20 on Linux, Android and FreeBSD alike: what a directory open
+/// carrying O_DIRECTORY answers for a plain file, and what the handle check
+/// answers where that flag cannot be requested (FdIsDirectory).
+constexpr UINT32 STAT_ENOTDIR = 20;
+
+// The targets whose directory open cannot carry O_DIRECTORY (QEMU user-mode
+// mis-reads the asm-generic flag on RISC-V, see DirectoryIterator::Create):
+// the open takes a file as readily as a directory, so the handle's type is
+// verified right after it (FdIsDirectory).
+#if (defined(PLATFORM_LINUX) || defined(PLATFORM_ANDROID) || defined(PLATFORM_FREEBSD)) && (defined(ARCHITECTURE_RISCV64) || defined(ARCHITECTURE_RISCV32))
+#define FS_OPEN_WITHOUT_O_DIRECTORY 1
+// statx/fstatat flag: an empty path stats the descriptor itself.
+constexpr UINT32 STAT_AT_EMPTY_PATH = 0x1000;
+#endif
+
 // struct stat field offsets for the stat above: st_mode, st_size, st_mtime.
 #if defined(PLATFORM_LINUX) || defined(PLATFORM_ANDROID) || defined(PLATFORM_SOLARIS)
 #if defined(PLATFORM_SOLARIS) && defined(ARCHITECTURE_I386)
@@ -172,5 +187,32 @@ inline SSIZE StatxAsStat(USIZE dirFd, PCCHAR path, UINT32 flags, UINT8 *statBuff
 	Memory::Copy(statBuffer + STAT_OFF_SIZE, statx + 40, sizeof(UINT64));
 	Memory::Copy(statBuffer + STAT_OFF_MTIME, statx + 112, sizeof(UINT64));
 	return 0;
+}
+#endif
+
+#ifdef FS_OPEN_WITHOUT_O_DIRECTORY
+/**
+ * @brief Is an open handle a directory — the check made where a directory open
+ *        cannot carry O_DIRECTORY, so a file opens as readily as a directory.
+ * @param fd The open handle, as the syscalls take it.
+ * @param statBuffer Scratch for struct stat (the caller's 256-byte buffer).
+ * @return 1 for a directory, 0 for anything else, -errno when the handle could
+ *         not be stat'ed.
+ */
+inline SSIZE FdIsDirectory(USIZE fd, UINT8 *statBuffer)
+{
+#if (defined(PLATFORM_LINUX) || defined(PLATFORM_ANDROID)) && defined(ARCHITECTURE_RISCV32)
+	SSIZE result = StatxAsStat(fd, "", STAT_AT_EMPTY_PATH, statBuffer); // riscv32 has no working fstatat
+#elif (defined(PLATFORM_LINUX) || defined(PLATFORM_ANDROID)) && defined(ARCHITECTURE_RISCV64)
+	SSIZE result = System::Call(SYS_FSTATAT, fd, (USIZE)"", (USIZE)statBuffer, (USIZE)STAT_AT_EMPTY_PATH);
+#elif defined(PLATFORM_FREEBSD) && defined(ARCHITECTURE_RISCV64)
+	SSIZE result = System::Call(SYS_FSTAT, fd, (USIZE)statBuffer); // fstat is its own syscall there
+#else
+#error "FdIsDirectory: no fd stat for this target — add a branch before widening FS_OPEN_WITHOUT_O_DIRECTORY"
+#endif
+	if (result != 0)
+		return result;
+	UINT32 mode = *(UINT32 *)(statBuffer + STAT_OFF_MODE);
+	return ((mode & STAT_S_IFMT) == STAT_S_IFDIR) ? 1 : 0;
 }
 #endif

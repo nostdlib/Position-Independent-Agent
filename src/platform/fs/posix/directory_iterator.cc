@@ -73,8 +73,8 @@ Result<DirectoryIterator, Error> DirectoryIterator::Create(PCWCHAR path)
 #if (defined(PLATFORM_LINUX) || defined(PLATFORM_ANDROID) || defined(PLATFORM_FREEBSD)) && (defined(ARCHITECTURE_AARCH64) || defined(ARCHITECTURE_RISCV64) || defined(ARCHITECTURE_RISCV32))
 	// RISC-V: omit O_DIRECTORY — QEMU user-mode does not translate the
 	// asm-generic O_DIRECTORY (0x4000) to the host value, so the flag is
-	// mis-interpreted as O_DIRECT on x86_64 hosts.  Safety is preserved
-	// because getdents64 returns ENOTDIR on non-directory fds.
+	// mis-interpreted as O_DIRECT on x86_64 hosts. The handle's type is
+	// verified after the open instead (FS_OPEN_WITHOUT_O_DIRECTORY below).
 	INT32 openFlags = O_RDONLY;
 #if defined(ARCHITECTURE_AARCH64)
 	openFlags |= O_DIRECTORY;
@@ -90,6 +90,22 @@ Result<DirectoryIterator, Error> DirectoryIterator::Create(PCWCHAR path)
 	{
 		return Result<DirectoryIterator, Error>::Err(Error::Posix((UINT32)(-fd)), Error::Fs_OpenFailed);
 	}
+
+#ifdef FS_OPEN_WITHOUT_O_DIRECTORY
+	// This open could not ask for O_DIRECTORY, so it takes a file as readily as
+	// a directory. The handle is verified before it is trusted, so a file is
+	// refused here with the ENOTDIR the flag would have answered — instead of
+	// surfacing later as a read error from getdents. A check that itself failed
+	// (a kernel with no fd stat) is no evidence either way: the handle is kept,
+	// as it was before this check, and getdents still refuses a file.
+	UINT8 statbuf[256];
+	Memory::Zero(statbuf, sizeof(statbuf));
+	if (FdIsDirectory((USIZE)fd, statbuf) == 0)
+	{
+		System::Call(SYS_CLOSE, (USIZE)fd);
+		return Result<DirectoryIterator, Error>::Err(Error::Posix(STAT_ENOTDIR), Error::Fs_OpenFailed);
+	}
+#endif
 
 	iter.handle = (PVOID)fd;
 	iter.isFirst = true;

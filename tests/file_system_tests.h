@@ -2038,7 +2038,8 @@ private:
 		// A file path is not a directory, whatever Open takes: iterating one must
 		// fail, never read as empty — FAT under OVMF hands a zero-byte file to Read
 		// as a clean end, which an empty-only delete would have taken for an empty
-		// directory and then removed.
+		// directory and then removed, and a POSIX open without O_DIRECTORY (RISC-V)
+		// hands a file to getdents as an error instead of refusing at the open.
 		if (!CreateEmptyFile(L"iter_file.bin")) return false;
 		WCHAR path[128];
 		BuildTestPath(L"iter_file.bin", Span<WCHAR>(path));
