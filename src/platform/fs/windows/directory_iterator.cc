@@ -53,6 +53,9 @@ static VOID FillEntry(DirectoryEntry &entry, const FILE_BOTH_DIR_INFORMATION &da
 	entry.IsHidden = (attr & FILE_ATTRIBUTE_HIDDEN) != 0;
 	entry.IsSystem = (attr & FILE_ATTRIBUTE_SYSTEM) != 0;
 	entry.IsReadOnly = (attr & FILE_ATTRIBUTE_READONLY) != 0;
+	// A junction or directory symlink carries DIRECTORY too: IsLink is what
+	// tells a tree walk to remove it as a leaf instead of descending into it.
+	entry.IsLink = (attr & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
 
 	// 4. Timestamps
 	entry.CreationTime = data.CreationTime.QuadPart;
@@ -388,6 +391,7 @@ Result<VOID, Error> DirectoryIterator::Next()
 
 				currentEntry.IsDirectory = true;
 				currentEntry.IsDrive = true;
+				currentEntry.IsLink = false;
 
 				// DriveType[] uses Win32 drive type constants directly
 				if (devMapResult)

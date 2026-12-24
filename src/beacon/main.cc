@@ -103,6 +103,14 @@ static USIZE BuildIdentityHeaders(const SystemInfo &info, const CHAR *sessionKey
         return "GetFileContent";
     case CommandType::Command_GetFileChunkHash:
         return "GetFileChunkHash";
+    case CommandType::Command_PutFileContent:
+        return "PutFileContent";
+    case CommandType::Command_CreateDirectory:
+        return "CreateDirectory";
+    case CommandType::Command_DeleteDirectory:
+        return "DeleteDirectory";
+    case CommandType::Command_DeleteFile:
+        return "DeleteFile";
     case CommandType::Command_WriteShell:
         return "WriteShell";
     case CommandType::Command_ReadShell:
@@ -151,6 +159,10 @@ INT32 start()
     commandHandlers[CommandType::Command_GetDirectoryContent] = Handle_GetDirectoryContentCommand;
     commandHandlers[CommandType::Command_GetFileContent] = Handle_GetFileContentCommand;
     commandHandlers[CommandType::Command_GetFileChunkHash] = Handle_GetFileChunkHashCommand;
+    commandHandlers[CommandType::Command_PutFileContent] = Handle_PutFileContentCommand;
+    commandHandlers[CommandType::Command_CreateDirectory] = Handle_CreateDirectoryCommand;
+    commandHandlers[CommandType::Command_DeleteDirectory] = Handle_DeleteDirectoryCommand;
+    commandHandlers[CommandType::Command_DeleteFile] = Handle_DeleteFileCommand;
 #endif
 #if SUPPORT_SHELL
     commandHandlers[CommandType::Command_OpenShell] = Handle_OpenShellCommand;

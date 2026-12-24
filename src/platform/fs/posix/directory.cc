@@ -1,5 +1,7 @@
 #include "platform/fs/directory.h"
+#include "platform/fs/file.h"
 #include "platform/fs/posix/posix_path.h"
+#include "platform/fs/posix/posix_stat.h"
 #include "core/memory/memory.h"
 #include "core/string/string.h"
 #if defined(PLATFORM_LINUX)
@@ -56,5 +58,53 @@ Result<VOID, Error> Directory::Delete(PCWCHAR path)
 #endif
 	if (result == 0)
 		return Result<VOID, Error>::Ok();
+	// ENOTEMPTY is the one errno whose value differs per POSIX OS (the kernel header
+	// knows this OS's), so it is named as the platform-neutral cause here rather than
+	// feeding a per-OS table into the beacon's classifier.
+	if (result == -ENOTEMPTY)
+		return Result<VOID, Error>::Err(Error(Error::Fs_DirectoryNotEmpty));
 	return Result<VOID, Error>::Err(Error::Posix((UINT32)(-result)), Error::Fs_DeleteDirFailed);
+}
+
+Result<BOOL, Error> Directory::IsLink(PCWCHAR path)
+{
+	CHAR utf8Path[8192];
+	NormalizePathToUtf8(path, Span<CHAR>(utf8Path));
+
+	// Room for struct stat on every target (the iterator's size), not just Linux x86_64's 144.
+	UINT8 statbuf[256];
+	Memory::Zero(statbuf, sizeof(statbuf));
+	SSIZE result = FstatatNoFollow((USIZE)AT_FDCWD, utf8Path, statbuf);
+	if (result != 0)
+		return Result<BOOL, Error>::Err(Error::Posix((UINT32)(-result)), Error::Fs_PathResolveFailed);
+
+	UINT32 mode = *(UINT32 *)(statbuf + STAT_OFF_MODE);
+	return Result<BOOL, Error>::Ok(((mode & STAT_S_IFMT) == STAT_S_IFLNK));
+}
+
+Result<BOOL, Error> Directory::Exists(PCWCHAR path)
+{
+	CHAR utf8Path[8192];
+	NormalizePathToUtf8(path, Span<CHAR>(utf8Path));
+
+	UINT8 statbuf[256];
+	Memory::Zero(statbuf, sizeof(statbuf));
+	SSIZE result = FstatatNoFollow((USIZE)AT_FDCWD, utf8Path, statbuf);
+	if (result != 0)
+	{
+		// Not there is an answer, not a failure; the caller's own call reports
+		// anything else.
+		if ((UINT32)(-result) == STAT_ENOENT)
+			return Result<BOOL, Error>::Ok(false);
+		return Result<BOOL, Error>::Err(Error::Posix((UINT32)(-result)), Error::Fs_PathResolveFailed);
+	}
+
+	UINT32 mode = *(UINT32 *)(statbuf + STAT_OFF_MODE);
+	return Result<BOOL, Error>::Ok(((mode & STAT_S_IFMT) == STAT_S_IFDIR));
+}
+
+Result<VOID, Error> Directory::DeleteLink(PCWCHAR path)
+{
+	// unlink never follows a symlink, whatever it points at — a directory included.
+	return File::Delete(path);
 }

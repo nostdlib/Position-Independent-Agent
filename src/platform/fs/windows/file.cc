@@ -40,10 +40,20 @@ Result<File, Error> File::Open(PCWCHAR path, INT32 flags)
 	// 1. Map Access Flags
 	if (flags & File::ModeRead)
 		dwDesiredAccess |= GENERIC_READ;
-	if (flags & File::ModeWrite)
-		dwDesiredAccess |= GENERIC_WRITE;
 	if (flags & File::ModeAppend)
-		dwDesiredAccess |= FILE_APPEND_DATA;
+	{
+		// NT appends only while the handle holds FILE_APPEND_DATA WITHOUT
+		// FILE_WRITE_DATA: with both, a write lands at the file pointer — 0 after
+		// open — and an "append" overwrites the file's head. GENERIC_WRITE is the
+		// generic mask, which the kernel expands to BOTH bits, so masking a
+		// specific bit off it removes nothing; an append handle asks for the
+		// specific append rights instead.
+		dwDesiredAccess |= FILE_APPEND_DATA | FILE_WRITE_ATTRIBUTES | FILE_WRITE_EA | SYNCHRONIZE | READ_CONTROL;
+	}
+	else if (flags & File::ModeWrite)
+	{
+		dwDesiredAccess |= GENERIC_WRITE;
+	}
 
 	// 2. Map Creation/Truncation Flags
 	if (flags & File::ModeCreate)
@@ -130,9 +140,11 @@ Result<VOID, Error> File::Delete(PCWCHAR path)
 
 	InitializeObjectAttributes(&attr, &ntName, OBJ_CASE_INSENSITIVE, nullptr, nullptr);
 
+	// FILE_OPEN_REPARSE_POINT: a symbolic link is deleted as the link itself. Without
+	// it the open follows the link and the delete disposition lands on the TARGET file.
 	auto createResult = NTDLL::ZwCreateFile(&hFile, SYNCHRONIZE | DELETE, &attr, &io, nullptr, 0,
 											FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-											FILE_OPEN, FILE_DELETE_ON_CLOSE | FILE_NON_DIRECTORY_FILE, nullptr, 0);
+											FILE_OPEN, FILE_DELETE_ON_CLOSE | FILE_NON_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT, nullptr, 0);
 
 	if (!createResult)
 	{

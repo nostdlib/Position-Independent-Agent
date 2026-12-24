@@ -1,5 +1,6 @@
 #include "platform/fs/file.h"
 #include "platform/fs/posix/posix_path.h"
+#include "platform/fs/posix/posix_stat.h"
 #include "core/memory/memory.h"
 #include "core/string/string.h"
 #if defined(PLATFORM_LINUX)
@@ -114,6 +115,24 @@ Result<File, Error> File::Open(PCWCHAR path, INT32 flags)
 	openFlags |= O_LARGEFILE;
 #endif
 
+	// A write target that already exists must be a regular file: a FIFO with no
+	// reader blocks the open itself before a byte is written (the command loop
+	// would never return), and a socket or device is never an upload destination.
+	// Links are followed — the type that matters is the target's. A path that is
+	// not there is left to the open (it is about to be created, or the open
+	// reports it); a directory too (the open refuses it with its own EISDIR).
+	if (flags & (File::ModeWrite | File::ModeAppend))
+	{
+		UINT8 statbuf[256];
+		Memory::Zero(statbuf, sizeof(statbuf));
+		if (FstatFollow((USIZE)AT_FDCWD, utf8Path, statbuf) == 0)
+		{
+			const UINT32 type = *(UINT32 *)(statbuf + STAT_OFF_MODE) & STAT_S_IFMT;
+			if (type != STAT_S_IFREG && type != STAT_S_IFDIR)
+				return Result<File, Error>::Err(Error::Posix(STAT_EINVAL), Error::Fs_OpenFailed);
+		}
+	}
+
 	SSIZE fd;
 #if (defined(PLATFORM_LINUX) || defined(PLATFORM_ANDROID) || defined(PLATFORM_FREEBSD)) && (defined(ARCHITECTURE_AARCH64) || defined(ARCHITECTURE_RISCV64) || defined(ARCHITECTURE_RISCV32)) || defined(PLATFORM_SOLARIS)
 	fd = System::Call(SYS_OPENAT, AT_FDCWD, (USIZE)utf8Path, openFlags, mode);
@@ -158,7 +177,9 @@ Result<VOID, Error> File::Exists(PCWCHAR path)
 
 	UINT8 statbuf[144];
 
-#if (defined(PLATFORM_LINUX) || defined(PLATFORM_ANDROID) || defined(PLATFORM_FREEBSD)) && (defined(ARCHITECTURE_AARCH64) || defined(ARCHITECTURE_RISCV64) || defined(ARCHITECTURE_RISCV32)) || defined(PLATFORM_SOLARIS)
+#if (defined(PLATFORM_LINUX) || defined(PLATFORM_ANDROID)) && defined(ARCHITECTURE_RISCV32)
+	SSIZE result = StatxAsStat((USIZE)AT_FDCWD, utf8Path, 0, statbuf); // riscv32 answers fstatat with ENOSYS
+#elif (defined(PLATFORM_LINUX) || defined(PLATFORM_ANDROID) || defined(PLATFORM_FREEBSD)) && (defined(ARCHITECTURE_AARCH64) || defined(ARCHITECTURE_RISCV64) || defined(ARCHITECTURE_RISCV32)) || defined(PLATFORM_SOLARIS)
 	SSIZE result = System::Call(SYS_FSTATAT, AT_FDCWD, (USIZE)utf8Path, (USIZE)statbuf, 0);
 #elif defined(PLATFORM_MACOS) || defined(PLATFORM_IOS)
 	SSIZE result = System::Call(SYS_STAT64, (USIZE)utf8Path, (USIZE)statbuf);

@@ -22,10 +22,13 @@ Top-level application layer — connects to a relay server over WebSocket (TLS 1
 │       │                                                     │
 │  ┌────┴─────────────────────────────────────────────────┐   │
 │  │              Command Handlers                        │   │
-│  ├─ Hello               → build info, SystemInfo + mask │   │
 │  ├─ GetDirectoryContent → DirectoryIterator             │   │
 │  ├─ GetFileContent      → File::Open + Read             │   │
 │  ├─ GetFileChunkHash    → File read + SHA-256           │   │
+│  ├─ PutFileContent      → File::Open + Write            │   │
+│  ├─ CreateDirectory     → Directory::Create             │   │
+│  ├─ DeleteDirectory     → TreeDelete (platform layer)   │   │
+│  ├─ DeleteFile          → FileDelete (platform layer)   │   │
 │  ├─ OpenShell           → ShellManager::Open            │   │
 │  ├─ WriteShell          → Shell::Write                  │   │
 │  ├─ ReadShell           → Shell::Read                   │   │
@@ -85,12 +88,15 @@ using CommandHandler = VOID (*)(PCHAR command, USIZE commandLength,
 
 CommandHandler commandHandlers[CommandType::CommandTypeCount] = {nullptr};
 // Core (mandatory, always registered)
-commandHandlers[CommandType::Command_Hello] = Handle_HelloCommand;
-commandHandlers[CommandType::Command_Exit]  = Handle_ExitCommand;
+commandHandlers[CommandType::Command_Exit] = Handle_ExitCommand;
 #if SUPPORT_FILESYSTEM
 commandHandlers[CommandType::Command_GetDirectoryContent] = Handle_GetDirectoryContentCommand;
 commandHandlers[CommandType::Command_GetFileContent]      = Handle_GetFileContentCommand;
 commandHandlers[CommandType::Command_GetFileChunkHash]    = Handle_GetFileChunkHashCommand;
+commandHandlers[CommandType::Command_PutFileContent]      = Handle_PutFileContentCommand;
+commandHandlers[CommandType::Command_CreateDirectory]     = Handle_CreateDirectoryCommand;
+commandHandlers[CommandType::Command_DeleteDirectory]     = Handle_DeleteDirectoryCommand;
+commandHandlers[CommandType::Command_DeleteFile]          = Handle_DeleteFileCommand;
 #endif
 #if SUPPORT_SHELL
 commandHandlers[CommandType::Command_OpenShell]  = Handle_OpenShellCommand;
@@ -104,7 +110,7 @@ commandHandlers[CommandType::Command_GetScreenshot] = Handle_GetScreenshotComman
 #endif
 ```
 
-`Hello` and `Exit` are mandatory core commands. Each other group is compiled in only when its `SUPPORT_<CATEGORY>` macro is set (default `1`); compiled-out commands answer with `StatusUnknownCommand`.
+`Exit` is the mandatory core command (identity rides the upgrade headers — there is no `Hello`). Each other group is compiled in only when its `SUPPORT_<CATEGORY>` macro is set (default `1`); compiled-out commands answer with `StatusUnknownCommand`. Opcodes 11 and 12 (`0x0B`/`0x0C`) belong to other agent breeds and stay empty in the table, so this agent's commands continue at `0x0D` through `0x10`.
 
 ### Command: GetScreenshot
 

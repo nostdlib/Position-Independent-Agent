@@ -48,11 +48,13 @@ This project solves that: a full C++23 codebase that compiles to position-indepe
 - **Position-Independent** - A custom LLVM pass ([pic-transform](tools/pic-transform/)) eliminates `.data`/`.rodata`/`.bss` sections at compile time, producing binaries with only a `.text` section — fully relocatable as raw shellcode, executable in RX-only memory with no writable pages required
 - **Cross-Platform** - 8 platforms (Windows, Linux, macOS, FreeBSD, Solaris, UEFI, Android, iOS) across 7 architectures (i386, x86_64, armv7a, aarch64, riscv32, riscv64, mips64) via direct syscalls
 - **TLS 1.3 + WebSocket** - Encrypted command-and-control over `wss://` using ChaCha20-Poly1305 AEAD (RFC 8446, RFC 6455)
-- **Binary Command Protocol** - 11 command types over WebSocket:
-  - `Hello` - handshake: `AgentBuildInfo` (API version, agent name id, commit hash — first, so the C2 can determine the packet structure) + `SystemInfo` (machine UUID, hostname, username, CPU architecture, agent platform, OS version) + 64-bit `CapabilityMask`
+- **Binary Command Protocol** - 14 command types over WebSocket (identity rides the upgrade request as HTTP headers, there is no handshake command):
   - `GetDirectoryContent` - Directory listing with metadata, sent page by page when the directory is too big for one frame
-  - `GetFileContent` - File read at offset
+  - `GetFileContent` - File read at offset (download, chunked)
   - `GetFileChunkHash` - SHA-256 hash of file chunk
+  - `PutFileContent` - File write at offset (upload, chunked)
+  - `CreateDirectory` / `DeleteDirectory` - Folder create; folder delete, empty-only or recursive
+  - `DeleteFile` - File delete (a link as itself; a folder is refused)
   - `OpenShell` / `CloseShell` - Interactive shell session lifecycle (PTY on POSIX, `cmd.exe` on Windows)
   - `WriteShell` / `ReadShell` - Shell input/output by server-assigned `shellId`
   - `GetDisplays` - Display enumeration with geometry
@@ -130,7 +132,7 @@ The project is built on a clean layered abstraction that separates concerns and 
 ```
 +-------------------------------------------------------------+
 |  BEACON (Agent Layer)                                       |
-|  Command dispatcher, 11 command handlers, screen capture    |
+|  Command dispatcher, 14 command handlers, screen capture    |
 +-------------------------------------------------------------+
 |  LIB (Runtime Abstraction Layer)                            |
 |  Cryptography, TLS 1.3, HTTP, DNS, WebSocket, JPEG encoder  |
@@ -383,17 +385,13 @@ All OS interaction is through **direct system calls or native kernel APIs** — 
 
 ## Supported Commands
 
-All commands use a binary protocol over WebSocket. Each message starts with a `UINT8` command type byte followed by command-specific payload. Every response begins with a `UINT32` status code (`0` = success, non-zero = error).
+All commands use a binary protocol over WebSocket. Each message starts with a `UINT8` command type byte, then a `UINT32` correlation id (little-endian), then the command-specific payload. Every response begins with a `UINT32` status code (`0` = success, non-zero = error) followed by the echoed correlation id.
 
-### `Hello` (0x00)
+### Identity (no command — WebSocket upgrade headers)
 
-Handshake: returns build metadata first (so the C2 can identify the agent and
-packet structure before parsing the rest), then system identification, and a
-64-bit capability mask so the C2 can determine which feature categories this
-beacon supports.
+There is no handshake command. Build metadata and system identification travel on the upgrade request as `X-Agent-*` headers (built in `main.cc BuildIdentityHeaders`), ending in the 64-bit capability mask so the C2 can determine which feature categories this beacon supports.
 
-- **Request**: No payload (command type byte only)
-- **Response**: `UINT32 status` + `AgentBuildInfo` + `SystemInfo` + `CapabilityMask` (8 bytes)
+`SystemInfo` layout (packed):
 
 `SystemInfo` layout (packed):
 
@@ -417,13 +415,14 @@ beacon supports.
 
 Category bit assignments:
 
-| Bit   | Category   | Commands owned                                                  |
-|-------|------------|-----------------------------------------------------------------|
-| 0     | FileSystem | `GetDirectoryContent`, `GetFileContent`, `GetFileChunkHash`     |
-| 1     | Shell      | `OpenShell`, `CloseShell`, `ReadShell`, `WriteShell`            |
-| 2     | Display    | `GetDisplays`, `GetScreenshot`                                  |
-| —     | (core)     | `Hello`, `Exit` — mandatory, always available, not advertised   |
-| 3–63  | reserved   | 0                                                               |
+| Bit   | Category          | Commands owned                                                  |
+|-------|-------------------|-----------------------------------------------------------------|
+| 0     | Shell             | `OpenShell`, `CloseShell`, `ReadShell`, `WriteShell`            |
+| 1     | FileSystem        | `GetDirectoryContent`, `GetFileContent`, `GetFileChunkHash`, `PutFileContent`, `CreateDirectory`, `DeleteDirectory`, `DeleteFile` |
+| 2     | Display           | `GetDisplays`, `GetScreenshot`                                  |
+| 3, 4  | other breeds      | `UpgradeNetFramework`, `UpgradeNative` — not this agent's; the codes are reserved in the shared table and stay 0 here |
+| —     | (core)            | `Exit` — mandatory, always available, not advertised            |
+| 5–63  | reserved          | 0                                                               |
 
 Which feature categories are supported is fixed at **compile time** by the `SUPPORT_<CATEGORY>` macros (default `1`; override to `0` per build/platform to compile a whole category out — its commands are then neither registered in the dispatch table nor advertised in this mask).
 
@@ -446,13 +445,13 @@ Lists all entries in a directory (excluding `.` and `..`). An empty path enumera
 
 **Paging.** `maxEntries` is clamped to 1..65536 (the C2 asks for 16384). A page stops at that entry count, at 1 MiB of entries, or after 5 seconds of reading — whichever comes first *after at least one entry*, so a slow phone (one COM round trip per object) never outruns the reply and a listing always advances. The agent keeps at most **4 listings open** — a directory handle left open would keep a removable volume from ejecting — and closes one when it ends, on CLOSE, on any read error, when a fifth listing needs its slot (the one read longest ago goes), and whenever the WebSocket session ends. There is no idle timer: the C2 sends CLOSE for every listing it stops reading. A NEXT for a cursor the agent no longer holds answers `66`. A page cut exactly at its entry limit cannot know the directory ended: a listing that fills its last page is ended by one more, empty, page. `paged_listing.h` writes the pages and `listing_cursors.h` holds the open listings (`src/platform/fs/`).
 
-**Error responses carry a detail tail.** Any filesystem command that fails responds with `UINT32 status (=1)` + `UINT32 errorCode` (8 bytes), where `errorCode` is a **platform-independent `ErrorCodes` value** — the beacon classifies its own OS error (errno / NTSTATUS / EFI status) at the failure site into a stable cause code, so consumers never need per-OS code tables: `67` = access denied (`Fs_AccessDenied`), `68` = path not found (`Fs_PathNotFound`), `69` = device/volume removed (`Fs_DeviceGone`), plus the existing failure-site codes (e.g. `59` = path too long, `66` = malformed command, `50` = open failed) when no more specific cause applies. Success responses are unchanged; older C2 parsers stop at the status word and ignore the tail. A listing that fails mid-iteration (volume removed, access revoked) is returned as an error, never as a truncated success.
+**Error responses carry a detail tail.** Any filesystem command that fails responds with `UINT32 status (=1)` + `UINT32 errorCode` (8 bytes), where `errorCode` is a **platform-independent `ErrorCodes` value** — the beacon classifies its own OS error (errno / NTSTATUS / EFI status) at the failure site into a stable cause code, so consumers never need per-OS code tables: `67` = access denied (`Fs_AccessDenied`), `68` = path not found (`Fs_PathNotFound`), `69` = device/volume removed (`Fs_DeviceGone`), `88` = directory not empty (`Fs_DirectoryNotEmpty`), `89` = the path is a directory (`Fs_IsDirectory`, a file delete aimed at a folder), plus the existing failure-site codes (e.g. `59` = path too long, `66` = malformed command, `50` = open failed) when no more specific cause applies. Success responses are unchanged; older C2 parsers stop at the status word and ignore the tail. A listing that fails mid-iteration (volume removed, access revoked) is returned as an error, never as a truncated success.
 
 `entry` layout (variable length, no padding — built by `WireListing` in `src/platform/fs/wire_listing.h`):
 
 | Field        | Size     | Encoding                                                                  |
 |--------------|----------|---------------------------------------------------------------------------|
-| `attrs`      | 1        | bit0 `IsDirectory` · bit1 `IsDrive` · bit2 `IsHidden` · bit3 `IsSystem` · bit4 `IsReadOnly` · bits5-7 drive `Type` |
+| `attrs`      | 1        | bit0 `IsDirectory` · bit1 `IsDrive` · bit2 `IsHidden` · bit3 `IsSystem` · bit4 `IsReadOnly` · bit5 `IsLink` (non-drive entries: a symlink / junction / reparse point) · bits5-7 drive `Type` (drive entries only) |
 | `size`       | 1..10    | LEB128 varint `UINT64` — all entries (directories too)                    |
 | `ctime`      | 4        | `UINT32 LE` unix-epoch seconds (0 = unknown)                              |
 | `mtime`      | 4        | `UINT32 LE` unix-epoch seconds (0 = unknown)                              |
@@ -460,7 +459,7 @@ Lists all entries in a directory (excluding `.` and `..`). An empty path enumera
 | `nameLen`    | 2        | `UINT16 LE` — byte length of the name bytes below (the variable-length tail; every fixed-shape field precedes it) |
 | `name`       | 0..1020  | WTF-8: UTF-8 plus 3-byte sequences for lone surrogates (see below). Platform-dependent ceiling: ≤765 B on 16-bit-WCHAR platforms (Windows/UEFI), ≤1020 B on 32-bit-WCHAR platforms (POSIX — astral single units) |
 
-Names carry the same semantics as before: drive roots are `"X:\"` (Windows) or a portable-device pseudo-root/absolute mount path (see below); when `IsDrive`, the type bits carry the Win32 drive type (2=Removable, 3=Fixed, 4=Remote, 5=CD-ROM, 6=RAM disk). Timestamps are unix-epoch seconds — Windows/WPD convert their FILETIMEs, POSIX passes `st_mtime` through (the old format shipped raw FILETIMEs, which mis-scaled POSIX dates C2-side), UEFI sends 0. Post-2106 timestamps saturate at `0xFFFFFFFF`, pre-1970 clamps to 0. `IsReadOnly` is functional in the C2: read-only files are never transferred (fill it from `FILE_ATTRIBUTE_READONLY` / `(st_mode & 0222) == 0` / `EFI_FILE_READ_ONLY`).
+Names carry the same semantics as before: drive roots are `"X:\"` (Windows) or a portable-device pseudo-root/absolute mount path (see below); when `IsDrive`, the type bits carry the Win32 drive type (2=Removable, 3=Fixed, 4=Remote, 5=CD-ROM, 6=RAM disk); on any other entry bit 5 says the entry is a symbolic link or junction (a link to a directory still sets `IsDirectory` — the C2 must not follow it into a folder delete). Timestamps are unix-epoch seconds — Windows/WPD convert their FILETIMEs, POSIX passes `st_mtime` through (the old format shipped raw FILETIMEs, which mis-scaled POSIX dates C2-side), UEFI sends 0. Post-2106 timestamps saturate at `0xFFFFFFFF`, pre-1970 clamps to 0. `IsReadOnly` is functional in the C2: read-only files are never transferred (fill it from `FILE_ATTRIBUTE_READONLY` / `(st_mode & 0222) == 0` / `EFI_FILE_READ_ONLY`).
 
 The volume serial is the value `vol X:` reports (`FileFsVolumeInformation.VolumeSerialNumber` on Windows). It is stable across drive-letter changes when a removable drive is replugged, so the C2 can recognize a previously scanned drive by comparing serials. `0` means unknown — the drive is still listed. Remote drives (`DRIVE_REMOTE`) skip the query so an unreachable share cannot stall the listing; unknown-type and local drives are still queried.
 
@@ -488,21 +487,50 @@ Computes a SHA-256 hash of a file chunk.
 - **Request**: `UINT64 chunkSize` + `UINT64 offset` + `CHAR16[] filePath`
 - **Response**: `UINT32 status` + `UINT8[32]` (SHA-256 digest)
 
-### `WriteShell` (0x04)
+### `PutFileContent` (0x0D)
+
+Writes one chunk to a file — the upload counterpart of `GetFileContent`. A large file is uploaded as repeated requests at growing offsets.
+
+- **Request**: `UINT64 size` + `UINT64 offset` + `UINT8 mode` + `CHAR16[] filePath` (NUL-terminated) + `UINT8[size]` data (raw bytes, not base64). `mode` carries the agent's own `File::Open` flags: `0x02` write, `0x04` append, `0x08` create if missing, `0x10` truncate — so the C2 decides whether a missing file is created and an existing one is truncated (an upload sends create|write|truncate for its first chunk and create|write + offset for the rest). `size` must equal the data bytes present and is at most 16 MiB; a mismatch is rejected, never clamped. A mode without write or append is malformed, and so is a truncate the request could not follow through — without write (the file would be emptied by a request that then fails to write), together with append (the truncate lands before an append positioning that can still fail), or at a non-zero offset (before a seek that can still fail). In every such case the file would be left emptied — chunk 0 truncates at offset 0 with write. On POSIX an existing target that is not a regular file is refused before the open: a FIFO with no reader would block the open itself, and the command loop with it.
+- **Response**: `UINT32 status` + `UINT64 bytesWritten`. A short write answers with the real count; the C2 treats anything but the full chunk as a failure. `offset` is honored unless the mode is append.
+
+### `CreateDirectory` (0x0E)
+
+Creates one directory — a single level, a missing parent fails with `Fs_PathNotFound`.
+
+- **Request**: `CHAR16[] directoryPath` (NUL-terminated) — exactly that: a frame with no terminator, or with bytes after it, is `Command_Invalid` (the prefix would name a shorter path than the frame carries).
+- **Response**: `UINT32 status`. A directory that already exists succeeds on every platform.
+
+### `DeleteDirectory` (0x0F)
+
+Deletes a directory — empty-only by default, or everything under it.
+
+- **Request**: `CHAR16[] directoryPath` (NUL-terminated) + `UINT8 flags`, bit 0 (`0x01`) = recursive
+- **Response**: `UINT32 status` + `UINT32 entriesDeleted` + `UINT32 failedEntries`. When the root itself could not be removed the status is `1` and the `UINT32 errorCode` sits between status and counts, so a partial sweep is still visible.
+- Non-recursive on a non-empty directory answers `Fs_DirectoryNotEmpty` (`88`). The recursive walk (`src/platform/fs/tree_delete.h`) never follows a link: a symlink or junction inside the tree is removed as the link itself and its target is left alone, a root that is itself a link is removed the same way, and the walk stops 16 levels down (a deeper directory is counted failed, never skipped silently). A child that cannot be removed is counted and the walk continues. A trailing separator on the root is dropped first (POSIX resolves `link/` as the link's target whatever no-follow flag the stat carries; on Windows a drive root keeps its separator — `C:` is drive-relative). A bare filesystem root (`/` or `\` — the platform layer normalizes either spelling — the UEFI volume root, `C:\` or `\\server\share`, in their `\\?\` NT spellings too) and a root holding a `.` or `..` component are refused with `Command_Invalid` before anything is touched — `/` would lose every writable descendant before its own removal fails, and `/a/b/..` is `/a`, whose contents the walk would otherwise delete. An entry the platform layer's path normalization would rewrite is left in place and counted — on POSIX a name holding a literal backslash (it becomes a separator), on Windows a name ending in a period or a space (Win32 normalization strips them, so `file.` is unreachable by path and the walk would act on `file`).
+
+### `DeleteFile` (0x10)
+
+Deletes one file. A symbolic link or junction is removed as the link itself, never as what it points at. A directory is refused with `Fs_IsDirectory` (`89`) before anything is touched — on every platform, by the agent's own check (`src/platform/fs/file_delete.h`): EFI's delete would otherwise remove a non-empty directory and report success. A missing path answers `Fs_PathNotFound`.
+
+- **Request**: `CHAR16[] filePath` (NUL-terminated) — exactly that, as with `CreateDirectory`.
+- **Response**: `UINT32 status`. A failure is `UINT32 status = 1` + `UINT32 errorCode`.
+
+### `WriteShell` (0x02)
 
 Sends input to an interactive shell session. The shell must be opened first with `OpenShell`. On POSIX platforms, the shell runs in a PTY (pseudo-terminal) for interactive behavior.
 
 - **Request**: `UINT64 shellId` + `UINT8[] input` (raw UTF-8 bytes, trailing null bytes are stripped)
 - **Response**: `UINT32 status`
 
-### `ReadShell` (0x05)
+### `ReadShell` (0x03)
 
 Reads available output from an interactive shell session. On POSIX platforms, stdout and stderr are merged through the PTY.
 
 - **Request**: `UINT64 shellId`
 - **Response**: `UINT32 status` + `UINT8[] data` (null-terminated shell output)
 
-### `GetDisplays` (0x06)
+### `GetDisplays` (0x08)
 
 Enumerates all connected display devices with their geometry.
 
@@ -519,7 +547,7 @@ Enumerates all connected display devices with their geometry.
 | `Height`  | `UINT32` | Vertical resolution in pixels                |
 | `Primary` | `BOOL`   | Whether this is the primary display          |
 
-### `GetScreenshot` (0x07)
+### `GetScreenshot` (0x09)
 
 Captures a JPEG-encoded screenshot of a specified display.
 
@@ -534,21 +562,21 @@ Captures a JPEG-encoded screenshot of a specified display.
 | `imageAsJpeg` | `CHAR[sizeOfData]` | Image                              |
 
 
-### `CloseShell` (0x08)
+### `CloseShell` (0x04)
 
 Closes a shell session, freeing its slot for reuse. Idempotent — safe to call on an id that was never opened or already closed.
 
 - **Request**: `UINT64 shellId`
 - **Response**: `UINT32 status`
 
-### `Exit` (0x09)
+### `Exit` (0x0A)
 
 Gracefully terminates the agent. The handler sets `Context::shouldExit`; the main loop sends the ACK, exits its loops, and tears down through the platform `ExitProcess()` abstraction (on UEFI this maps to `EfiResetShutdown`).
 
 - **Request**: No payload (command type byte only)
 - **Response**: `UINT32 status`
 
-### `OpenShell` (0x0a)
+### `OpenShell` (0x01)
 
 Opens a new interactive shell session. The beacon owns slot assignment: it picks the first free slot in a 256-slot pool, spawns the shell there, and returns the assigned `shellId`. The client must reuse this id for `WriteShell`/`ReadShell`/`CloseShell` rather than choosing its own. The id is a 64-bit value to match pointer width, leaving room for a future revision to ship an opaque handle instead of a slot index.
 

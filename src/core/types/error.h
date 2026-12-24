@@ -160,6 +160,12 @@ struct Error
 		Fs_AccessDenied = 67,  // permission denied (EACCES/EPERM, STATUS_ACCESS_DENIED, EFI_ACCESS_DENIED)
 		Fs_PathNotFound = 68,  // the path no longer exists (ENOENT/ENOTDIR, STATUS_OBJECT_*_NOT_FOUND, EFI_NOT_FOUND)
 		Fs_DeviceGone = 69,	// volume/device removed or dismounted mid-operation
+		// A directory delete on a non-empty directory (ENOTEMPTY, STATUS_DIRECTORY_NOT_EMPTY).
+		// Slot placement is a gap fill: 70–87 are allocated below, 89 beside it.
+		Fs_DirectoryNotEmpty = 88,
+		// A file delete aimed at a directory: refused before anything is touched, on every
+		// platform (the classification is the beacon's own — no OS is asked to answer it).
+		Fs_IsDirectory = 89,
 
 		// -------------------------
 		// Crypto errors (60–63)

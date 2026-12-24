@@ -14,6 +14,42 @@ NOINLINE EFI_GUID MakeFsProtocolGuid()
 	return g;
 }
 
+// EFI_FILE_INFO_ID {09576E92-6D3F-11D2-8E39-00A0C969723B}
+NOINLINE EFI_GUID MakeFileInfoGuid()
+{
+	EFI_GUID g;
+	g.Data1 = 0x09576E92;
+	g.Data2 = 0x6D3F;
+	g.Data3 = 0x11D2;
+	g.Data4[0] = 0x8E; g.Data4[1] = 0x39; g.Data4[2] = 0x00; g.Data4[3] = 0xA0;
+	g.Data4[4] = 0xC9; g.Data4[5] = 0x69; g.Data4[6] = 0x72; g.Data4[7] = 0x3B;
+	return g;
+}
+
+EFI_STATUS QueryIsDirectory(EFI_FILE_PROTOCOL *handle, BOOL *isDirectory)
+{
+	*isDirectory = false;
+
+	// The sizing call answers EFI_BUFFER_TOO_SMALL by design and names the size.
+	EFI_GUID fileInfoId = MakeFileInfoGuid();
+	USIZE infoSize = 0;
+	handle->GetInfo(handle, &fileInfoId, &infoSize, nullptr);
+	if (infoSize == 0)
+		return EFI_INVALID_PARAMETER;
+
+	EFI_CONTEXT *ctx = GetEfiContext();
+	EFI_BOOT_SERVICES *bs = ctx->SystemTable->BootServices;
+	EFI_FILE_INFO *fileInfo = nullptr;
+	EFI_STATUS status = bs->AllocatePool(EfiLoaderData, infoSize, (PVOID *)&fileInfo);
+	if (EFI_ERROR_CHECK(status))
+		return status;
+
+	status = handle->GetInfo(handle, &fileInfoId, &infoSize, fileInfo);
+	if (!EFI_ERROR_CHECK(status))
+		*isDirectory = (fileInfo->Attribute & EFI_FILE_DIRECTORY) != 0;
+	bs->FreePool(fileInfo);
+	return status;
+}
 EFI_FILE_PROTOCOL *GetRootDirectory()
 {
 	EFI_CONTEXT *ctx = GetEfiContext();
@@ -56,8 +92,10 @@ EFI_FILE_PROTOCOL *GetRootDirectory()
 	return nullptr;
 }
 
-EFI_FILE_PROTOCOL *OpenFileFromRoot(EFI_FILE_PROTOCOL *root, PCWCHAR path, UINT64 mode, UINT64 attributes)
+EFI_FILE_PROTOCOL *OpenFileFromRoot(EFI_FILE_PROTOCOL *root, PCWCHAR path, UINT64 mode, UINT64 attributes, EFI_STATUS *openStatus)
 {
+	if (openStatus != nullptr)
+		*openStatus = EFI_SUCCESS;
 	if (root == nullptr || path == nullptr)
 		return nullptr;
 
@@ -68,6 +106,8 @@ EFI_FILE_PROTOCOL *OpenFileFromRoot(EFI_FILE_PROTOCOL *root, PCWCHAR path, UINT6
 
 	EFI_FILE_PROTOCOL *handle = nullptr;
 	EFI_STATUS status = root->Open(root, &handle, (CHAR16 *)normalizedBuf, mode, attributes);
+	if (openStatus != nullptr)
+		*openStatus = status;
 
 	if (EFI_ERROR_CHECK(status))
 		return nullptr;

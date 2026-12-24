@@ -1,9 +1,13 @@
 #include "commands.h"
 #include "memory.h"
 #include "file.h"
+#include "directory.h"
 #include "directory_iterator.h"
 #include "wire_listing.h"
+#include "wire_file_commands.h"
 #include "paged_listing.h"
+#include "tree_delete.h"
+#include "file_delete.h"
 #include "path.h"
 #include "string.h"
 #include "math.h"
@@ -17,13 +21,6 @@
 // =============================================================================
 // Wire helpers
 // =============================================================================
-
-/// Upper bound the beacon will read for one GetFileContent command — a
-/// ceiling only (the beacon allocates exactly what is requested); it exists
-/// so a hostile/malformed wire request cannot demand a huge single heap
-/// allocation. A larger request is clamped, which the protocol
-/// already permits (reads may return fewer bytes than asked — EOF does).
-constexpr UINT64 MAX_FILE_CHUNK_SIZE = 16 * 1024 * 1024;
 
 // The widest path any handler decodes (its WCHAR directoryPath buffer).
 constexpr USIZE MaxWirePathUnits = 2048;
@@ -77,8 +74,11 @@ static BOOL DecodeWirePath(PCHAR command, USIZE commandLength, WCHAR *widePath, 
 // through unchanged. OS errors (the chain's root) are classified HERE, the
 // only layer that knows which OS produced them, into the Fs_* CAUSE codes:
 // consumers branch on a stable enum and never mirror per-OS code tables.
-// Unmapped OS errors degrade to the chain's outer failure-site code (e.g.
-// Fs_OpenFailed) — still platform-independent, just less specific.
+// The errno values named below agree on every POSIX target; one that differs
+// per OS (ENOTEMPTY) is reported as the cause by the platform layer at the
+// failure site instead. Unmapped OS errors degrade to the chain's outer
+// failure-site code (e.g. Fs_OpenFailed) — still platform-independent, just
+// less specific.
 static UINT32 ClassifyError(const Error &error)
 {
     switch (error.RootPlatform())
@@ -91,6 +91,8 @@ static UINT32 ClassifyError(const Error &error)
         case 0xC0000034u: // STATUS_OBJECT_NAME_NOT_FOUND
         case 0xC000003Au: // STATUS_OBJECT_PATH_NOT_FOUND
             return Error::Fs_PathNotFound;
+        case 0xC0000101u: // STATUS_DIRECTORY_NOT_EMPTY
+            return Error::Fs_DirectoryNotEmpty;
         case 0xC00000E6u: // STATUS_NO_SUCH_DEVICE
         case 0xC00000C0u: // STATUS_DEVICE_DOES_NOT_EXIST
         case 0xC00002B6u: // STATUS_DEVICE_REMOVED
@@ -306,8 +308,8 @@ VOID Handle_GetFileContentCommand(PCHAR command, USIZE commandLength, PPCHAR res
     // Getting parameters from command buffer: read count, offset and file path
     UINT64 readCount = *(PUINT64)(command);
     UINT64 offset = *(PUINT64)(command + sizeof(UINT64));
-    if (readCount > MAX_FILE_CHUNK_SIZE)
-        readCount = MAX_FILE_CHUNK_SIZE; // defend the beacon heap from a hostile/large request
+    if (readCount > FILE_COMMAND_MAX_CHUNK_SIZE)
+        readCount = FILE_COMMAND_MAX_CHUNK_SIZE; // defend the beacon heap from a hostile/large request
     LOG_INFO("Reading file content with offset: %llu and count: %llu.", offset, readCount);
 
     WCHAR filePath[2048];
@@ -473,6 +475,193 @@ VOID Handle_GetFileChunkHashCommand(PCHAR command, USIZE commandLength, PPCHAR r
     writer.Write<UINT32>(StatusCode::StatusSuccess);
     writer.WriteBytes(Span<const UINT8>(digest, SHA256_DIGEST_SIZE));
     LOG_INFO("GetFileChunkHash: hashed %llu bytes", (UINT64)totalRead);
+}
+
+// Writes one chunk to a file — the upload command. Request:
+// [size:u64][offset:u64][mode:u8][path:CHAR16..NUL][data]. The mode is the
+// File::Open flag set (write / append / create / truncate), so the C2 decides
+// whether a missing file is created and an existing one is truncated; the
+// data must be exactly `size` bytes — a mismatch is rejected, never clamped.
+// Reply: [status:u32][bytesWritten:u64]. A short write answers with the real
+// count; the C2 treats anything but the full chunk as a failure.
+VOID Handle_PutFileContentCommand(PCHAR command, USIZE commandLength, PPCHAR response, PUSIZE responseLength, [[maybe_unused]] Context *context)
+{
+    Result<FileWriteRequest, Error> parsed = FileWriteRequest::Parse((const UINT8 *)command, commandLength);
+    if (!parsed)
+    {
+        LOG_ERROR("PutFileContent: malformed request: %e", parsed.Error());
+        WriteErrorDetailResponse(response, responseLength, parsed.Error());
+        return;
+    }
+    const FileWriteRequest request = parsed.Value();
+
+    // The data follows the terminator, so the decoder sees the path and stops there.
+    WCHAR filePath[2048];
+    if (!DecodeWirePath(command + request.PathOffset, commandLength - request.PathOffset, filePath, 2048))
+    {
+        WriteErrorDetailResponse(response, responseLength, Error(Error::Fs_PathTooLong));
+        return;
+    }
+    LOG_INFO("PutFileContent: %ws offset=%llu size=%llu mode=0x%x", filePath, request.Offset, request.Size, (UINT32)request.Mode);
+
+    auto openResult = File::Open(filePath, request.Mode);
+    if (!openResult)
+    {
+        LOG_ERROR("PutFileContent: cannot open %ws: %e", filePath, openResult.Error());
+        WriteErrorDetailResponse(response, responseLength, openResult.Error());
+        return;
+    }
+
+    File &file = openResult.Value();
+    // An append always lands at the end; every other mode writes where told.
+    if (request.Offset > 0 && (request.Mode & File::ModeAppend) == 0)
+    {
+        auto setOffsetResult = file.SetOffset(request.Offset);
+        if (!setOffsetResult)
+        {
+            LOG_ERROR("PutFileContent: cannot seek %ws to %llu: %e", filePath, request.Offset, setOffsetResult.Error());
+            WriteErrorDetailResponse(response, responseLength, setOffsetResult.Error());
+            return;
+        }
+    }
+
+    // A zero-length chunk is a valid request: it is how an empty file is created.
+    UINT32 bytesWritten = 0;
+    if (request.DataLength > 0)
+    {
+        auto writeResult = file.Write(Span<const UINT8>((const UINT8 *)command + request.DataOffset, request.DataLength));
+        if (!writeResult)
+        {
+            LOG_ERROR("PutFileContent: write of %llu bytes to %ws failed: %e", request.Size, filePath, writeResult.Error());
+            WriteErrorDetailResponse(response, responseLength, writeResult.Error());
+            return;
+        }
+        bytesWritten = writeResult.Value();
+    }
+
+    *responseLength = sizeof(UINT32) + sizeof(UINT64);
+    *response = new CHAR[*responseLength];
+    if (*response == nullptr)
+    {
+        *responseLength = 0;
+        return;
+    }
+    BinaryWriter writer{Span<UINT8>((UINT8 *)*response, *responseLength)};
+    writer.Write<UINT32>(StatusCode::StatusSuccess);
+    writer.Write<UINT64>((UINT64)bytesWritten);
+    LOG_INFO("PutFileContent: %llu of %llu bytes written at offset %llu", (UINT64)bytesWritten, request.Size, request.Offset);
+}
+
+// Creates one directory — a single level, a missing parent fails. Request:
+// [path:CHAR16..NUL]. Reply: [status:u32]. A directory that already exists
+// succeeds on every platform (mkdir -p's idempotence, one level at a time).
+VOID Handle_CreateDirectoryCommand(PCHAR command, USIZE commandLength, PPCHAR response, PUSIZE responseLength, [[maybe_unused]] Context *context)
+{
+    // The frame is exactly one terminated path: a missing terminator or a
+    // trailing byte names a shorter path than the one acted on.
+    Result<PathRequest, Error> parsed = PathRequest::Parse((const UINT8 *)command, commandLength);
+    if (!parsed)
+    {
+        WriteErrorDetailResponse(response, responseLength, parsed.Error());
+        return;
+    }
+    WCHAR directoryPath[2048];
+    if (!DecodeWirePath(command, parsed.Value().PathEnd, directoryPath, 2048))
+    {
+        WriteErrorDetailResponse(response, responseLength, Error(Error::Fs_PathTooLong));
+        return;
+    }
+    LOG_INFO("CreateDirectory: %ws", directoryPath);
+
+    Result<VOID, Error> created = Directory::Create(directoryPath);
+    if (!created)
+    {
+        LOG_ERROR("CreateDirectory failed on %ws: %e", directoryPath, created.Error());
+        WriteErrorDetailResponse(response, responseLength, created.Error());
+        return;
+    }
+    WriteErrorResponse(response, responseLength, StatusCode::StatusSuccess);
+}
+
+// Deletes a directory — empty-only unless the request's flags ask for the
+// whole tree. Request: [path:CHAR16..NUL][flags:u8], bit 0 = recursive.
+// Reply: [status:u32][entriesDeleted:u32][failedEntries:u32]; when the root
+// itself could not be removed the status is 1 and the cause code rides
+// between status and counts, so the operator sees what a partial sweep did.
+// A root that is itself a link is removed as the link; the walk never follows
+// a link (see tree_delete.h).
+VOID Handle_DeleteDirectoryCommand(PCHAR command, USIZE commandLength, PPCHAR response, PUSIZE responseLength, [[maybe_unused]] Context *context)
+{
+    Result<DeleteDirectoryRequest, Error> parsed = DeleteDirectoryRequest::Parse((const UINT8 *)command, commandLength);
+    if (!parsed)
+    {
+        LOG_ERROR("DeleteDirectory: malformed request: %e", parsed.Error());
+        WriteErrorDetailResponse(response, responseLength, parsed.Error());
+        return;
+    }
+    const DeleteDirectoryRequest request = parsed.Value();
+
+    WCHAR directoryPath[2048];
+    if (!DecodeWirePath(command, request.PathEnd, directoryPath, 2048))
+    {
+        WriteErrorDetailResponse(response, responseLength, Error(Error::Fs_PathTooLong));
+        return;
+    }
+    const BOOL recursive = (request.Flags & DeleteDirectoryRequest::Recursive) != 0;
+    LOG_INFO("DeleteDirectory: %ws (%s)", directoryPath, recursive ? "recursive" : "empty-only");
+
+    TreeDeleteStats stats = {0, 0};
+    Result<VOID, Error> deleted = TreeDelete::Delete(directoryPath, recursive, stats);
+    if (deleted)
+        LOG_INFO("DeleteDirectory: removed %ws (%u entries, %u failed)", directoryPath, stats.EntriesDeleted, stats.Failed);
+    else
+        LOG_ERROR("DeleteDirectory left %ws in place: %e (%u entries deleted, %u failed)",
+                  directoryPath, deleted.Error(), stats.EntriesDeleted, stats.Failed);
+
+    *responseLength = sizeof(UINT32) * 3 + (deleted ? 0 : sizeof(UINT32));
+    *response = new CHAR[*responseLength];
+    if (*response == nullptr)
+    {
+        *responseLength = 0;
+        return;
+    }
+    BinaryWriter writer{Span<UINT8>((UINT8 *)*response, *responseLength)};
+    writer.Write<UINT32>(deleted ? StatusCode::StatusSuccess : StatusCode::StatusError);
+    if (!deleted)
+        writer.Write<UINT32>(ClassifyError(deleted.Error()));
+    writer.Write<UINT32>(stats.EntriesDeleted);
+    writer.Write<UINT32>(stats.Failed);
+}
+
+// Deletes one file — or one link as itself. Request: [path:CHAR16..NUL].
+// Reply: [status:u32]; a failure is [status=1][errorCode:u32]. A directory is
+// refused (Fs_IsDirectory) before anything is touched — it has its own command,
+// and EFI's delete would otherwise remove a non-empty tree (see file_delete.h).
+VOID Handle_DeleteFileCommand(PCHAR command, USIZE commandLength, PPCHAR response, PUSIZE responseLength, [[maybe_unused]] Context *context)
+{
+    // Exactly one terminated path, nothing after it (see PathRequest).
+    Result<PathRequest, Error> parsed = PathRequest::Parse((const UINT8 *)command, commandLength);
+    if (!parsed)
+    {
+        WriteErrorDetailResponse(response, responseLength, parsed.Error());
+        return;
+    }
+    WCHAR filePath[2048];
+    if (!DecodeWirePath(command, parsed.Value().PathEnd, filePath, 2048))
+    {
+        WriteErrorDetailResponse(response, responseLength, Error(Error::Fs_PathTooLong));
+        return;
+    }
+    LOG_INFO("DeleteFile: %ws", filePath);
+
+    Result<VOID, Error> deleted = FileDelete::Delete(filePath);
+    if (!deleted)
+    {
+        LOG_ERROR("DeleteFile failed on %ws: %e", filePath, deleted.Error());
+        WriteErrorDetailResponse(response, responseLength, deleted.Error());
+        return;
+    }
+    WriteErrorResponse(response, responseLength, StatusCode::StatusSuccess);
 }
 
 // Open (spawn) a shell. Request: (none). Response: [status:4][shellId:8].

@@ -36,12 +36,24 @@ Result<DirectoryIterator, Error> DirectoryIterator::Create(PCWCHAR path)
 	EFI_FILE_PROTOCOL *dirHandle = OpenFileFromRoot(root, path, EFI_FILE_MODE_READ, 0);
 	root->Close(root);
 
-	if (dirHandle != nullptr)
+	if (dirHandle == nullptr)
+		return Result<DirectoryIterator, Error>::Err(Error::Fs_OpenFailed);
+
+	// Open takes a file path as readily as a directory's, and a zero-byte file
+	// handed to Read even answers a clean end — which an empty-only delete would
+	// read as an empty directory and then remove. Only a handle EFI calls a
+	// directory is iterated; anything else is the POSIX ENOTDIR answer.
+	BOOL isDirectory = false;
+	EFI_STATUS status = QueryIsDirectory(dirHandle, &isDirectory);
+	if (EFI_ERROR_CHECK(status) || !isDirectory)
 	{
-		iter.handle = (PVOID)dirHandle;
-		return Result<DirectoryIterator, Error>::Ok(static_cast<DirectoryIterator &&>(iter));
+		dirHandle->Close(dirHandle);
+		return Result<DirectoryIterator, Error>::Err(
+			Error::Uefi((UINT32)(EFI_ERROR_CHECK(status) ? status : EFI_INVALID_PARAMETER)), Error::Fs_OpenFailed);
 	}
-	return Result<DirectoryIterator, Error>::Err(Error::Fs_OpenFailed);
+
+	iter.handle = (PVOID)dirHandle;
+	return Result<DirectoryIterator, Error>::Ok(static_cast<DirectoryIterator &&>(iter));
 }
 
 DirectoryIterator::DirectoryIterator(DirectoryIterator &&other) noexcept
@@ -140,6 +152,7 @@ Result<VOID, Error> DirectoryIterator::Next()
 	// Fill other fields
 	currentEntry.Size = fileInfo->FileSize;
 	currentEntry.IsDirectory = (fileInfo->Attribute & EFI_FILE_DIRECTORY) != 0;
+	currentEntry.IsLink = false; // UEFI has no links
 	currentEntry.IsDrive = false;
 	currentEntry.VolumeSerial = 0;
 	currentEntry.IsHidden = (fileInfo->Attribute & EFI_FILE_HIDDEN) != 0;

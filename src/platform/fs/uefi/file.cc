@@ -8,42 +8,34 @@
 #include "platform/fs/uefi/uefi_fs_helpers.h"
 #include "core/memory/memory.h"
 
-// EFI_FILE_INFO_ID {09576E92-6D3F-11D2-8E39-00A0C969723B}
-static NOINLINE EFI_GUID MakeFileInfoGuid()
-{
-	EFI_GUID g;
-	g.Data1 = 0x09576E92;
-	g.Data2 = 0x6D3F;
-	g.Data3 = 0x11D2;
-	g.Data4[0] = 0x8E; g.Data4[1] = 0x39; g.Data4[2] = 0x00; g.Data4[3] = 0xA0;
-	g.Data4[4] = 0xC9; g.Data4[5] = 0x69; g.Data4[6] = 0x72; g.Data4[7] = 0x3B;
-	return g;
-}
-
 // =============================================================================
 // Helper: Query file size via EFI_FILE_INFO
 // =============================================================================
 
-static NOINLINE UINT64 QueryFileSize(EFI_FILE_PROTOCOL &fp)
+static NOINLINE BOOL QueryFileSize(EFI_FILE_PROTOCOL &fp, UINT64 &size)
 {
+	size = 0;
 	EFI_GUID fileInfoId = MakeFileInfoGuid();
 	USIZE infoSize = 0;
 	fp.GetInfo(&fp, &fileInfoId, &infoSize, nullptr);
 	if (infoSize == 0)
-		return 0;
+		return false;
 
 	EFI_CONTEXT *ctx = GetEfiContext();
 	EFI_BOOT_SERVICES *bs = ctx->SystemTable->BootServices;
 
-	UINT64 size = 0;
+	BOOL known = false;
 	EFI_FILE_INFO *fileInfo = nullptr;
 	if (!EFI_ERROR_CHECK(bs->AllocatePool(EfiLoaderData, infoSize, (PVOID *)&fileInfo)))
 	{
 		if (!EFI_ERROR_CHECK(fp.GetInfo(&fp, &fileInfoId, &infoSize, fileInfo)))
+		{
 			size = fileInfo->FileSize;
+			known = true;
+		}
 		bs->FreePool(fileInfo);
 	}
-	return size;
+	return known;
 }
 
 // =============================================================================
@@ -103,7 +95,11 @@ Result<File, Error> File::Open(PCWCHAR path, INT32 flags)
 	if (flags & File::ModeRead)
 		mode |= EFI_FILE_MODE_READ;
 	if (flags & File::ModeWrite)
-		mode |= EFI_FILE_MODE_WRITE;
+	{
+		// Never write-only: FAT under OVMF answers EFI_NOT_FOUND for an existing
+		// file opened without READ, so the writable handle is opened for both.
+		mode |= EFI_FILE_MODE_WRITE | EFI_FILE_MODE_READ;
+	}
 	if (flags & File::ModeCreate)
 		mode |= EFI_FILE_MODE_CREATE;
 
@@ -132,7 +128,18 @@ Result<File, Error> File::Open(PCWCHAR path, INT32 flags)
 	}
 
 	// Query file size before constructing the File (keeps the constructor trivial)
-	UINT64 size = QueryFileSize(*handle);
+	UINT64 size = 0;
+	const BOOL sizeKnown = QueryFileSize(*handle, size);
+
+	// EFI has no append mode: an append handle is positioned at the end by hand
+	// (after any truncation, so append+truncate still starts at 0). A size that
+	// could not be read, or a positioning that failed, must not leave the handle
+	// at 0 — the next write would overwrite the file's head — so the open fails.
+	if (flags & File::ModeAppend && (!sizeKnown || EFI_ERROR_CHECK(handle->SetPosition(handle, size))))
+	{
+		handle->Close(handle);
+		return Result<File, Error>::Err(Error::Fs_OpenFailed);
+	}
 
 	return Result<File, Error>::Ok(File((PVOID)handle, size));
 }
@@ -150,8 +157,11 @@ Result<VOID, Error> File::Delete(PCWCHAR path)
 		return Result<VOID, Error>::Err(Error::Fs_DeleteFailed);
 
 	// EFI_FILE_PROTOCOL.Delete closes the handle and deletes the file
+	// EFI_FILE_PROTOCOL.Delete closes the handle and deletes the file
 	EFI_STATUS status = handle->Delete(handle);
-	if (EFI_ERROR_CHECK(status))
+	// Only EFI_SUCCESS is a deletion: EFI_WARN_DELETE_FAILURE means the handle
+	// closed but the file is still there, and must never read as success.
+	if (status != EFI_SUCCESS)
 		return Result<VOID, Error>::Err(Error::Uefi((UINT32)status), Error::Fs_DeleteFailed);
 	return Result<VOID, Error>::Ok();
 }

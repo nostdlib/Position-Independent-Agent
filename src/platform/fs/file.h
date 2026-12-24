@@ -45,6 +45,16 @@ public:
 	 * path resolves case-insensitively (open and existence check alike, like the
 	 * directory listing), and an open carrying none of the
 	 * write/create/truncate flags shares the file with other writers.
+	 * ModeAppend lands every write at the end on every platform (POSIX O_APPEND; a
+	 * Windows handle then holds FILE_APPEND_DATA without FILE_WRITE_DATA — asked for
+	 * as the specific rights, since the generic write mask expands to both and NT
+	 * only appends for the append-only shape; UEFI has no append mode, seeks to the
+	 * end, and fails the open when the end cannot be found rather than write over
+	 * the file's head). A UEFI write handle is opened for reading as well: FAT
+	 * under OVMF answers EFI_NOT_FOUND for an existing file opened write-only.
+	 * On POSIX a write or append open refuses an existing target that is not a
+	 * regular file or a directory (a FIFO with no reader would block the open
+	 * itself); a missing path is left to the open.
 	 * The returned File owns the handle and closes it on destruction (RAII).
 	 * @param path Null-terminated wide string file path.
 	 * @param flags Bitmask of ModeRead, ModeWrite, ModeAppend, ModeCreate, ModeTruncate, ModeBinary.

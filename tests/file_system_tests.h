@@ -2,6 +2,8 @@
 
 #include "lib/runtime.h"
 #include "tests.h"
+#include "platform/fs/tree_delete.h"
+#include "platform/fs/file_delete.h"
 #if defined(PLATFORM_LINUX) && defined(ARCHITECTURE_X86_64)
 #include "platform/kernel/linux/syscall.h"
 #include "platform/kernel/linux/system.h"
@@ -33,6 +35,15 @@ public:
 
 		LOG_INFO("Running FileSystem Tests...");
 
+		// The destructive fixtures (tree delete, file delete) run under a fixed
+		// directory in the working directory. One that is already there is not
+		// ours to delete through: the suite refuses to run until it is removed.
+		if (PathExists(nullptr))
+		{
+			LOG_ERROR("test_io_root already exists in the working directory - remove it (or run elsewhere) before the file system suite");
+			return false;
+		}
+
 		RunTest(allPassed, &TestCreateNestedDirectories, "Create nested directories");
 		RunTest(allPassed, &TestCreateFilesInDirectories, "Create files in directories");
 		RunTest(allPassed, &TestWriteReadContent, "Write and read file content");
@@ -50,6 +61,18 @@ public:
 		RunTest(allPassed, &TestLargeDirectory, "Large directory exact count");
 		RunTest(allPassed, &TestReadOnlyModeMapping, "Read-only mode mapping");
 		RunTest(allPassed, &TestDriveEnumeration, "Drive enumeration");
+		RunTest(allPassed, &TestTreeDelete, "Tree delete: empty-only, missing root, recursive counts");
+		RunTest(allPassed, &TestTreeDeleteLinks, "Tree delete never follows a link");
+		RunTest(allPassed, &TestTreeDeleteDepthCap, "Tree delete stops at the depth cap");
+		RunTest(allPassed, &TestTreeDeleteActions, "Tree delete: the per-entry decision (links, unverified directories, the cap)");
+		RunTest(allPassed, &TestDirectoryExists, "Directory exists: directory, file, missing path, link");
+		RunTest(allPassed, &TestFileDelete, "File delete: file, directory refused, missing path, link");
+		RunTest(allPassed, &TestAppendWritesAtEnd, "Append lands at the end of the file");
+		RunTest(allPassed, &TestWriteRefusesSpecialFiles, "Write opens refuse a FIFO (never block on the open)");
+		RunTest(allPassed, &TestIteratorRefusesAFile, "Directory iterator refuses a file path");
+		RunTest(allPassed, &TestTreeDeleteTrailingSeparator, "Tree delete drops a trailing separator before the link check");
+		RunTest(allPassed, &TestTreeDeleteBackslashName, "Tree delete leaves a POSIX name holding a backslash in place");
+		RunTest(allPassed, &TestTreeDeleteRootForms, "Tree delete: root separators, drive roots and dot components");
 		RunTest(allPassed, &TestCleanup, "Cleanup files and directories");
 
 		if (allPassed)
@@ -980,11 +1003,11 @@ private:
 
 	// An entry unlinked between getdents and its stat must not ship as a
 	// zeroed ghost: the iterator drops it and continues with the next entry.
-	// Not assertable on Linux/Android riscv32: that kernel has no fstatat
-	// (statx only), so the iterator keeps the buffered names as they are.
+	// Linux/Android riscv32 stats through statx (FstatatNoFollow's shim), so the
+	// case is assertable there too.
 	static BOOL TestVanishedEntriesSkipped()
 	{
-#if (defined(PLATFORM_LINUX) || defined(PLATFORM_ANDROID) || defined(PLATFORM_MACOS) || defined(PLATFORM_IOS) || defined(PLATFORM_FREEBSD) || defined(PLATFORM_SOLARIS)) && !(defined(ARCHITECTURE_RISCV32) && (defined(PLATFORM_LINUX) || defined(PLATFORM_ANDROID)))
+#if defined(PLATFORM_LINUX) || defined(PLATFORM_ANDROID) || defined(PLATFORM_MACOS) || defined(PLATFORM_IOS) || defined(PLATFORM_FREEBSD) || defined(PLATFORM_SOLARIS)
 		if (!MkDir(L"vanish_dir"))
 		{
 			LOG_ERROR("Failed to create vanish_dir");
@@ -1590,9 +1613,10 @@ private:
 				break;
 			}
 			const DirectoryEntry &e = iter.Get();
-			if (StringUtils::Equals((PWCHAR)e.Name, (const WCHAR *)L"dirlink")) { sawDirlink = true; if (e.IsDirectory) { LOG_ERROR("dirlink listed as directory"); ok = false; } }
-			else if (StringUtils::Equals((PWCHAR)e.Name, (const WCHAR *)L"deadlink")) sawDeadlink = true;
-			else if (StringUtils::Equals((PWCHAR)e.Name, (const WCHAR *)L"apipe")) { sawFifo = true; if (e.IsDirectory) { LOG_ERROR("fifo listed as directory"); ok = false; } }
+			if (StringUtils::Equals((PWCHAR)e.Name, (const WCHAR *)L"dirlink")) { sawDirlink = true; if (e.IsDirectory) { LOG_ERROR("dirlink listed as directory"); ok = false; } if (!e.IsLink) { LOG_ERROR("dirlink not flagged as a link"); ok = false; } }
+			else if (StringUtils::Equals((PWCHAR)e.Name, (const WCHAR *)L"deadlink")) { sawDeadlink = true; if (!e.IsLink) { LOG_ERROR("deadlink not flagged as a link"); ok = false; } }
+			else if (StringUtils::Equals((PWCHAR)e.Name, (const WCHAR *)L"apipe")) { sawFifo = true; if (e.IsDirectory) { LOG_ERROR("fifo listed as directory"); ok = false; } if (e.IsLink) { LOG_ERROR("fifo flagged as a link"); ok = false; } }
+			else if (StringUtils::Equals((PWCHAR)e.Name, (const WCHAR *)L"target")) { if (e.IsLink) { LOG_ERROR("regular file flagged as a link"); ok = false; } }
 			else if (StringUtils::Equals((PWCHAR)e.Name, (const WCHAR *)L"C:")) { sawDrive = true; if (e.IsDrive) { LOG_ERROR("C: flagged as drive on POSIX"); ok = false; } }
 			else if (StringUtils::Equals((PWCHAR)e.Name, (const WCHAR *)L".hidden")) sawHidden = true;
 			else if (StringUtils::Length((PWCHAR)e.Name) == 255) sawLong = true;
@@ -1709,6 +1733,529 @@ private:
 		LOG_INFO("TestLargeDirectory skipped (POSIX-only)");
 		return true;
 #endif
+	}
+
+	// ── Tree delete (the DeleteDirectory command) ─────────────────────
+
+	/// Creates test_io_root/<suffix> with `text` as its content.
+	static BOOL WriteTestFile(PCWCHAR suffix, PCCHAR text)
+	{
+		WCHAR path[160];
+		BuildTestPath(suffix, Span<WCHAR>(path));
+		auto opened = File::Open(path, File::ModeCreate | File::ModeWrite | File::ModeTruncate);
+		if (!opened)
+			return false;
+		UINT8 bytes[32];
+		USIZE length = 0;
+		while (text[length] && length < 32) { bytes[length] = (UINT8)text[length]; length++; }
+		auto written = opened.Value().Write(Span<const UINT8>(bytes, length));
+		return written && written.Value() == length;
+	}
+
+	static BOOL TestTreeDelete()
+	{
+		// test_io_root/tree_dir/{a.txt, empty/, sub/{b.txt, deep/c.txt}}
+		if (!MkDir(L"tree_dir") || !MkDir(L"tree_dir\\sub") || !MkDir(L"tree_dir\\sub\\deep") || !MkDir(L"tree_dir\\empty"))
+		{
+			LOG_ERROR("tree fixture directories");
+			return false;
+		}
+		if (!WriteTestFile(L"tree_dir\\a.txt", "alpha") || !WriteTestFile(L"tree_dir\\sub\\b.txt", "beta") || !WriteTestFile(L"tree_dir\\sub\\deep\\c.txt", "gamma"))
+		{
+			LOG_ERROR("tree fixture files");
+			return false;
+		}
+
+		WCHAR path[160];
+		BuildTestPath(L"tree_dir", Span<WCHAR>(path));
+		TreeDeleteStats stats = {0, 0};
+
+		// Empty-only on a non-empty directory: refused, and nothing was touched.
+		auto refused = TreeDelete::Delete(path, false, stats);
+		if (refused) { LOG_ERROR("empty-only delete removed a non-empty tree"); return false; }
+#if defined(PLATFORM_LINUX) || defined(PLATFORM_ANDROID) || defined(PLATFORM_MACOS) || defined(PLATFORM_IOS) || defined(PLATFORM_FREEBSD) || defined(PLATFORM_SOLARIS)
+		// The POSIX failure site names the cause itself: ENOTEMPTY's value is per OS.
+		if (refused.Error().RootPlatform() != Error::PlatformKind::Runtime || refused.Error().RootCode() != Error::Fs_DirectoryNotEmpty)
+		{
+			LOG_ERROR("non-empty refusal lost its cause: %e", refused.Error());
+			return false;
+		}
+#endif
+		if (stats.EntriesDeleted != 0 || !PathExists(L"tree_dir\\a.txt") || !PathExists(L"tree_dir\\sub\\deep\\c.txt"))
+		{
+			LOG_ERROR("empty-only delete touched the tree");
+			return false;
+		}
+
+		// Empty-only on an empty directory: gone.
+		WCHAR empty[160];
+		BuildTestPath(L"tree_dir\\empty", Span<WCHAR>(empty));
+		if (!TreeDelete::Delete(empty, false, stats) || PathExists(L"tree_dir\\empty"))
+		{
+			LOG_ERROR("empty-only delete of an empty directory failed");
+			return false;
+		}
+
+		// A root that is not there is an error.
+		WCHAR missing[160];
+		BuildTestPath(L"tree_dir\\nope", Span<WCHAR>(missing));
+		if (TreeDelete::Delete(missing, true, stats)) { LOG_ERROR("a missing root deleted"); return false; }
+
+		// Recursive: a.txt, sub/b.txt, sub/deep/c.txt, sub/deep, sub — five entries.
+		stats = {0, 0};
+		if (!TreeDelete::Delete(path, true, stats)) { LOG_ERROR("recursive delete failed"); return false; }
+		if (stats.EntriesDeleted != 5 || stats.Failed != 0)
+		{
+			LOG_ERROR("recursive counts: %u deleted, %u failed", stats.EntriesDeleted, stats.Failed);
+			return false;
+		}
+		if (PathExists(L"tree_dir") || PathExists(L"tree_dir\\sub\\deep\\c.txt")) { LOG_ERROR("recursive delete left the tree"); return false; }
+
+		// An ordinary directory is not a link.
+		if (!MkDir(L"tree_dir")) return false;
+		BuildTestPath(L"tree_dir", Span<WCHAR>(path));
+		auto isLink = Directory::IsLink(path);
+		if (!isLink || isLink.Value()) { LOG_ERROR("a plain directory reported as a link"); return false; }
+		return (BOOL)RmDir(L"tree_dir");
+	}
+
+	static BOOL TestTreeDeleteLinks()
+	{
+#if defined(PLATFORM_LINUX) && defined(TEST_HAS_DIR_SYSCALLS)
+		// link_dir/keeper.txt must survive both deletes below.
+		if (!MkDir(L"link_dir") || !WriteTestFile(L"link_dir\\keeper.txt", "keep"))
+		{
+			LOG_ERROR("link fixture");
+			return false;
+		}
+		BOOL ok = true;
+		TreeDeleteStats stats = {0, 0};
+
+		// tree_root/{own.txt, lnk -> ../link_dir}: the walk removes the link itself.
+		if (!MkDir(L"tree_root") || !WriteTestFile(L"tree_root\\own.txt", "own"))
+		{
+			LOG_ERROR("link tree fixture");
+			return false;
+		}
+		(void)System::Call(TEST_SYS_SYMLINKAT, (USIZE)"../link_dir", (USIZE)-100, (USIZE)"test_io_root/tree_root/lnk");
+
+		WCHAR link[160];
+		BuildTestPath(L"tree_root\\lnk", Span<WCHAR>(link));
+		auto linkQuery = Directory::IsLink(link);
+		if (!linkQuery || !linkQuery.Value()) { LOG_ERROR("a symlink not reported as a link"); ok = false; }
+
+		WCHAR root[160];
+		BuildTestPath(L"tree_root", Span<WCHAR>(root));
+		if (!TreeDelete::Delete(root, true, stats)) { LOG_ERROR("recursive delete with a link inside failed"); ok = false; }
+		else if (stats.EntriesDeleted != 2 || stats.Failed != 0)
+		{
+			LOG_ERROR("link tree counts: %u deleted, %u failed", stats.EntriesDeleted, stats.Failed);
+			ok = false;
+		}
+		if (PathExists(L"tree_root") || PathExists(L"tree_root\\lnk")) { LOG_ERROR("the link tree was left behind"); ok = false; }
+		if (!PathExists(L"link_dir\\keeper.txt")) { LOG_ERROR("the walk followed the link and deleted its target"); ok = false; }
+
+		// A root that is itself a link: the link goes, the target stays.
+		(void)System::Call(TEST_SYS_SYMLINKAT, (USIZE)"link_dir", (USIZE)-100, (USIZE)"test_io_root/rootlink");
+		BuildTestPath(L"rootlink", Span<WCHAR>(link));
+		linkQuery = Directory::IsLink(link);
+		if (!linkQuery || !linkQuery.Value()) { LOG_ERROR("a symlink root not reported as a link"); ok = false; }
+		stats = {0, 0};
+		if (!TreeDelete::Delete(link, true, stats) || stats.EntriesDeleted != 1) { LOG_ERROR("symlink root delete failed"); ok = false; }
+		if (PathExists(L"rootlink")) { LOG_ERROR("the symlink root is still there"); ok = false; }
+		if (!PathExists(L"link_dir\\keeper.txt")) { LOG_ERROR("deleting a symlink root removed its target"); ok = false; }
+
+		if (!RmFile(L"link_dir\\keeper.txt") || !RmDir(L"link_dir")) ok = false;
+		return ok;
+#else
+		LOG_INFO("TestTreeDeleteLinks skipped (needs the symlink syscall)");
+		return true;
+#endif
+	}
+
+	static BOOL TestTreeDeleteDepthCap()
+	{
+		// MaxDepth + 2 nested directories with a file at the bottom: the levels
+		// past the cap are counted failed, and the root stays where it was.
+		WCHAR path[512];
+		USIZE length = BuildTestPath(nullptr, Span<WCHAR>(path));
+		constexpr USIZE levels = TreeDelete::MaxDepth + 2;
+		for (USIZE i = 0; i < levels; i++)
+		{
+			path[length++] = (WCHAR)PATH_SEPARATOR;
+			path[length++] = L'd';
+			path[length++] = L'0' + (WCHAR)(i / 10);
+			path[length++] = L'0' + (WCHAR)(i % 10);
+			path[length] = 0;
+			if (!Directory::Create(path)) { LOG_ERROR("depth fixture level %u", (UINT32)i); return false; }
+		}
+		path[length++] = (WCHAR)PATH_SEPARATOR;
+		path[length++] = L'b';
+		path[length] = 0;
+		auto bottom = File::Open(path, File::ModeCreate | File::ModeWrite);
+		if (!bottom) { LOG_ERROR("depth fixture bottom file"); return false; }
+		bottom.Value().Close();
+		length -= 2; // back to the deepest directory
+
+		WCHAR root[160];
+		BuildTestPath(L"d00", Span<WCHAR>(root));
+		TreeDeleteStats stats = {0, 0};
+		BOOL ok = true;
+		if (TreeDelete::Delete(root, true, stats)) { LOG_ERROR("a tree past the depth cap was fully deleted"); ok = false; }
+		if (stats.Failed == 0) { LOG_ERROR("the depth cap was not counted as a failure"); ok = false; }
+		if (!PathExists(L"d00")) { LOG_ERROR("the root was removed despite the cap"); ok = false; }
+
+		// Wind the fixture back up: the bottom file, then every level, deepest first.
+		path[length++] = (WCHAR)PATH_SEPARATOR;
+		path[length++] = L'b';
+		path[length] = 0;
+		if (!File::Delete(path)) ok = false;
+		length -= 2;
+		for (USIZE i = levels; i > 0; i--)
+		{
+			path[length] = 0;
+			if (!Directory::Delete(path)) { LOG_ERROR("depth fixture cleanup at level %u", (UINT32)(i - 1)); ok = false; }
+			length -= 4;
+		}
+		return ok;
+	}
+
+	static BOOL TestTreeDeleteActions()
+	{
+		// The walk's per-entry decision on synthetic entries: the entry's own flags first,
+		// then the fresh link check — a reported directory nobody could vouch for (d_type
+		// unknown, its stat failed) is removed as a leaf, never walked.
+		DirectoryEntry plainDir = {};
+		plainDir.IsDirectory = true;
+		DirectoryEntry file = {};
+		DirectoryEntry link = {};
+		link.IsDirectory = true; // a junction reports as a directory too
+		link.IsLink = true;
+
+		constexpr USIZE cap = TreeDelete::MaxDepth;
+		BOOL ok = true;
+		if (TreeDelete::ActionFor(plainDir, true, false, 0) != TreeDelete::TreeEntryAction::Recurse) { LOG_ERROR("a vouched-for directory should be walked"); ok = false; }
+		if (TreeDelete::ActionFor(plainDir, true, false, cap) != TreeDelete::TreeEntryAction::DeleteDirectory) { LOG_ERROR("the depth cap should stop the walk"); ok = false; }
+		if (TreeDelete::ActionFor(plainDir, false, false, 0) != TreeDelete::TreeEntryAction::DeleteDirectory) { LOG_ERROR("an unverified directory must be removed as a leaf"); ok = false; }
+		if (TreeDelete::ActionFor(plainDir, true, true, 0) != TreeDelete::TreeEntryAction::DeleteLink) { LOG_ERROR("a directory the link check calls a link must go as a link"); ok = false; }
+		if (TreeDelete::ActionFor(link, true, false, 0) != TreeDelete::TreeEntryAction::DeleteLink) { LOG_ERROR("a flagged link is removed as a link whatever the check says"); ok = false; }
+		if (TreeDelete::ActionFor(file, false, false, 0) != TreeDelete::TreeEntryAction::DeleteFile) { LOG_ERROR("a plain file is deleted as a file"); ok = false; }
+		return ok;
+	}
+
+	static BOOL TestDirectoryExists()
+	{
+		// exists_dir/{file.txt}: the directory answers TRUE, the file FALSE, a path
+		// that is not there FALSE (an answer, not an error), a link to the directory
+		// FALSE — it is a link, and IsLink says so.
+		if (!MkDir(L"exists_dir") || !WriteTestFile(L"exists_dir\\file.txt", "x"))
+		{
+			LOG_ERROR("exists fixture");
+			return false;
+		}
+		BOOL ok = true;
+		WCHAR path[160];
+		BuildTestPath(L"exists_dir", Span<WCHAR>(path));
+		auto directory = Directory::Exists(path);
+		if (!directory || !directory.Value()) { LOG_ERROR("a directory did not answer exists"); ok = false; }
+
+		BuildTestPath(L"exists_dir\\file.txt", Span<WCHAR>(path));
+		directory = Directory::Exists(path);
+		if (!directory || directory.Value()) { LOG_ERROR("a file answered exists as a directory"); ok = false; }
+
+		BuildTestPath(L"exists_dir\\nope", Span<WCHAR>(path));
+		directory = Directory::Exists(path);
+		if (!directory || directory.Value()) { LOG_ERROR("a missing path did not answer as not-a-directory"); ok = false; }
+
+#if defined(PLATFORM_LINUX) && defined(TEST_HAS_DIR_SYSCALLS)
+		(void)System::Call(TEST_SYS_SYMLINKAT, (USIZE)"exists_dir", (USIZE)-100, (USIZE)"test_io_root/exists_link");
+		BuildTestPath(L"exists_link", Span<WCHAR>(path));
+		directory = Directory::Exists(path);
+		if (!directory || directory.Value()) { LOG_ERROR("a link to a directory answered exists as a directory"); ok = false; }
+		if (!RmFile(L"exists_link")) ok = false;
+#endif
+		if (!RmFile(L"exists_dir\\file.txt") || !RmDir(L"exists_dir")) ok = false;
+		return ok;
+	}
+
+	static BOOL TestFileDelete()
+	{
+		// del_dir/{gone.txt, keeper.txt}: a file goes; a directory is refused before
+		// anything is touched — EFI's delete would remove a non-empty directory and
+		// report success, so every platform refuses the same way, by the beacon's own
+		// check; a missing path fails; a link goes as itself.
+		if (!MkDir(L"del_dir") || !WriteTestFile(L"del_dir\\gone.txt", "bye") || !WriteTestFile(L"del_dir\\keeper.txt", "stay"))
+		{
+			LOG_ERROR("file delete fixture");
+			return false;
+		}
+		WCHAR path[160];
+		BuildTestPath(L"del_dir\\gone.txt", Span<WCHAR>(path));
+		if (!FileDelete::Delete(path) || PathExists(L"del_dir\\gone.txt")) { LOG_ERROR("file delete left the file"); return false; }
+
+		BuildTestPath(L"del_dir", Span<WCHAR>(path));
+		auto refused = FileDelete::Delete(path);
+		if (refused) { LOG_ERROR("file delete removed a directory"); return false; }
+		if (refused.Error().RootPlatform() != Error::PlatformKind::Runtime || refused.Error().RootCode() != Error::Fs_IsDirectory)
+		{
+			LOG_ERROR("directory refusal lost its cause: %e", refused.Error());
+			return false;
+		}
+		if (!PathExists(L"del_dir") || !PathExists(L"del_dir\\keeper.txt")) { LOG_ERROR("the directory refusal touched the directory"); return false; }
+
+		BuildTestPath(L"del_dir\\nope.txt", Span<WCHAR>(path));
+		if (FileDelete::Delete(path)) { LOG_ERROR("a missing file deleted"); return false; }
+
+		BOOL ok = true;
+#if defined(PLATFORM_LINUX) && defined(TEST_HAS_DIR_SYSCALLS)
+		(void)System::Call(TEST_SYS_SYMLINKAT, (USIZE)"keeper.txt", (USIZE)-100, (USIZE)"test_io_root/del_dir/lnk");
+		BuildTestPath(L"del_dir\\lnk", Span<WCHAR>(path));
+		if (!FileDelete::Delete(path) || PathExists(L"del_dir\\lnk")) { LOG_ERROR("file symlink delete failed"); ok = false; }
+		if (!PathExists(L"del_dir\\keeper.txt")) { LOG_ERROR("deleting a file symlink removed its target"); ok = false; }
+#endif
+		if (!RmFile(L"del_dir\\keeper.txt") || !RmDir(L"del_dir")) ok = false;
+		return ok;
+	}
+
+	static BOOL TestAppendWritesAtEnd()
+	{
+		// "abc" then an appended "d" reads back "abcd" on every platform: the append
+		// handle must land at the end — NT writes at the file pointer (0 after open)
+		// unless the handle is append-only, and EFI has no append mode at all (the
+		// handle is positioned by hand, and a positioning that cannot be done fails
+		// the open rather than overwrite the head).
+		if (!WriteTestFile(L"append.bin", "abc")) { LOG_ERROR("append fixture"); return false; }
+		auto appending = OpenTestFile(L"append.bin", File::ModeWrite | File::ModeAppend);
+		if (!appending) { LOG_ERROR("append open failed: %e", appending.Error()); return false; }
+		auto written = appending.Value().Write(Span<const UINT8>((const UINT8 *)"d", 1));
+		appending.Value().Close();
+		if (!written || written.Value() != 1) { LOG_ERROR("append write failed"); return false; }
+
+		auto reading = OpenTestFile(L"append.bin", File::ModeRead);
+		if (!reading) { LOG_ERROR("append read-open failed"); return false; }
+		CHAR buffer[8] = {};
+		auto read = reading.Value().Read(Span<UINT8>((UINT8 *)buffer, sizeof(buffer)));
+		reading.Value().Close();
+		if (!read || read.Value() != 4 || buffer[0] != 'a' || buffer[1] != 'b' || buffer[2] != 'c' || buffer[3] != 'd')
+		{
+			LOG_ERROR("append did not land at the end");
+			return false;
+		}
+		return RmFile(L"append.bin");
+	}
+
+	static BOOL TestWriteRefusesSpecialFiles()
+	{
+#if defined(PLATFORM_LINUX) && defined(TEST_HAS_DIR_SYSCALLS)
+		// A FIFO with no reader blocks open(O_WRONLY) before a byte is written —
+		// the command loop would never return. An upload target that exists must
+		// be a regular file; the open refuses anything else before the syscall.
+		constexpr USIZE S_IFIFO = 0x1000;
+		(void)System::Call(TEST_SYS_MKNODAT, (USIZE)-100, (USIZE)"test_io_root/upload.fifo", (USIZE)(S_IFIFO | 0600), (USIZE)0);
+		WCHAR path[160];
+		BuildTestPath(L"upload.fifo", Span<WCHAR>(path));
+		BOOL ok = true;
+		auto first = File::Open(path, File::ModeCreate | File::ModeWrite | File::ModeTruncate);
+		if (first) { first.Value().Close(); LOG_ERROR("a FIFO opened as an upload target"); ok = false; }
+		auto appended = File::Open(path, File::ModeWrite | File::ModeAppend);
+		if (appended) { appended.Value().Close(); LOG_ERROR("a FIFO opened for append"); ok = false; }
+		(void)System::Call(TEST_SYS_UNLINKAT, (USIZE)-100, (USIZE)"test_io_root/upload.fifo", (USIZE)0);
+
+		// A regular file still opens for writing, and a missing one is created.
+		if (!WriteTestFile(L"regular.txt", "ok") || !RmFile(L"regular.txt")) ok = false;
+		return ok;
+#else
+		return true;
+#endif
+	}
+
+	static BOOL TestIteratorRefusesAFile()
+	{
+		// A file path is not a directory, whatever Open takes: iterating one must
+		// fail, never read as empty — FAT under OVMF hands a zero-byte file to Read
+		// as a clean end, which an empty-only delete would have taken for an empty
+		// directory and then removed, and a POSIX open without O_DIRECTORY (RISC-V)
+		// hands a file to getdents as an error instead of refusing at the open.
+		if (!CreateEmptyFile(L"iter_file.bin")) return false;
+		WCHAR path[128];
+		BuildTestPath(L"iter_file.bin", Span<WCHAR>(path));
+		auto created = DirectoryIterator::Create(path);
+		if (created) { created.Value().Close(); LOG_ERROR("iterating a file succeeded"); return false; }
+
+		TreeDeleteStats stats = {0, 0};
+		if (TreeDelete::Delete(path, false, stats)) { LOG_ERROR("an empty-only delete removed a file as a directory"); return false; }
+		if (!PathExists(L"iter_file.bin")) { LOG_ERROR("the file did not survive the directory delete"); return false; }
+		return RmFile(L"iter_file.bin");
+	}
+
+	static BOOL TestTreeDeleteTrailingSeparator()
+	{
+		// A root path that ends in a separator names the directory all the same;
+		// the separator is dropped before the link check, because POSIX resolves
+		// "link/" as the link's TARGET whatever no-follow flag the stat carries.
+		if (!MkDir(L"trail_dir")) return false;
+		WCHAR path[160];
+		BuildTestPath(L"trail_dir\\", Span<WCHAR>(path));
+		TreeDeleteStats stats = {0, 0};
+		if (!TreeDelete::Delete(path, false, stats) || PathExists(L"trail_dir")) { LOG_ERROR("empty-only delete with a trailing separator failed"); return false; }
+
+#if defined(PLATFORM_LINUX) && defined(TEST_HAS_DIR_SYSCALLS)
+		// trail_target/keeper.txt must survive: "trail_link/" is the LINK, not the target.
+		if (!MkDir(L"trail_target") || !WriteTestFile(L"trail_target\\keeper.txt", "keep")) { LOG_ERROR("trailing-separator link fixture"); return false; }
+		(void)System::Call(TEST_SYS_SYMLINKAT, (USIZE)"trail_target", (USIZE)-100, (USIZE)"test_io_root/trail_link");
+		BuildTestPath(L"trail_link/", Span<WCHAR>(path)); // the literal POSIX separator
+		stats = {0, 0};
+		if (!TreeDelete::Delete(path, true, stats) || stats.EntriesDeleted != 1) { LOG_ERROR("a symlink root with a trailing separator was not removed as a link"); return false; }
+		if (PathExists(L"trail_link")) { LOG_ERROR("the symlink root is still there"); return false; }
+		if (!PathExists(L"trail_target\\keeper.txt")) { LOG_ERROR("the trailing separator led the walk into the link target"); return false; }
+		if (!RmFile(L"trail_target\\keeper.txt") || !RmDir(L"trail_target")) return false;
+#endif
+		return true;
+	}
+
+	static BOOL TestTreeDeleteBackslashName()
+	{
+#if defined(PLATFORM_LINUX) && defined(TEST_HAS_DIR_SYSCALLS)
+		// bs_dir/{decoy.txt, a/b.txt, "a\b.txt"}: the last name holds a literal
+		// backslash — legal on POSIX — and every platform call normalizes it into a
+		// separator, so acting on it would reach a/b.txt instead. The walk leaves it
+		// in place and counts it; the others go; the root, still holding it, stays.
+		if (!MkDir(L"bs_dir") || !MkDir(L"bs_dir\\a") || !WriteTestFile(L"bs_dir\\decoy.txt", "x") || !WriteTestFile(L"bs_dir\\a\\b.txt", "y"))
+		{
+			LOG_ERROR("backslash fixture");
+			return false;
+		}
+		SSIZE fd = System::Call(SYS_OPENAT, (USIZE)-100, (USIZE)"test_io_root/bs_dir/a\\b.txt", O_WRONLY | O_CREAT | O_TRUNC, 0600);
+		if (fd < 0) { LOG_ERROR("cannot create a backslash name: %d", (INT32)fd); return false; }
+		(void)System::Call(SYS_CLOSE, (USIZE)fd);
+
+		WCHAR path[160];
+		BuildTestPath(L"bs_dir", Span<WCHAR>(path));
+		TreeDeleteStats stats = {0, 0};
+		if (TreeDelete::Delete(path, true, stats)) { LOG_ERROR("the walk reported success while one entry is unreachable"); return false; }
+		if (stats.EntriesDeleted != 3 || stats.Failed != 1) { LOG_ERROR("backslash counts: %u deleted, %u failed", stats.EntriesDeleted, stats.Failed); return false; }
+		if (PathExists(L"bs_dir\\decoy.txt") || PathExists(L"bs_dir\\a")) { LOG_ERROR("the reachable entries were left behind"); return false; }
+
+		fd = System::Call(SYS_OPENAT, (USIZE)-100, (USIZE)"test_io_root/bs_dir/a\\b.txt", O_RDONLY, 0);
+		if (fd < 0) { LOG_ERROR("the backslash-named file did not survive"); return false; }
+		(void)System::Call(SYS_CLOSE, (USIZE)fd);
+		(void)System::Call(TEST_SYS_UNLINKAT, (USIZE)-100, (USIZE)"test_io_root/bs_dir/a\\b.txt", (USIZE)0);
+		return RmDir(L"bs_dir");
+#else
+		return true;
+#endif
+	}
+
+	static BOOL TestTreeDeleteRootForms()
+	{
+		// RootLength: trailing separators go; a bare root keeps its one, and so does a
+		// drive root — on Windows alone, where `C:` is drive-relative (whatever the
+		// current directory on that drive is); elsewhere `x:` is an ordinary name
+		// and a link so named must lose its separator like any other root.
+#if defined(PLATFORM_WINDOWS)
+		constexpr USIZE driveRootLength = 3;
+#else
+		constexpr USIZE driveRootLength = 2;
+#endif
+		if (TreeDelete::RootLength(L"/") != 1 || TreeDelete::RootLength(L"C:\\") != driveRootLength || TreeDelete::RootLength(L"C:/") != driveRootLength)
+		{
+			LOG_ERROR("a root separator was dropped or kept on the wrong platform");
+			return false;
+		}
+		if (TreeDelete::RootLength(L"/a/b/") != 4 || TreeDelete::RootLength(L"/a/b//") != 4 || TreeDelete::RootLength(L"rel\\dir\\") != 7 || TreeDelete::RootLength(L"a") != 1)
+		{
+			LOG_ERROR("trailing separators not dropped");
+			return false;
+		}
+
+		// A bare filesystem root is never a delete root; a mounted path is not bare.
+#if defined(PLATFORM_WINDOWS)
+		if (!TreeDelete::IsFilesystemRoot(L"C:\\") || !TreeDelete::IsFilesystemRoot(L"C:") || !TreeDelete::IsFilesystemRoot(L"\\") ||
+		    !TreeDelete::IsFilesystemRoot(L"\\\\srv\\share") || !TreeDelete::IsFilesystemRoot(L"\\\\srv\\share\\") ||
+		    TreeDelete::IsFilesystemRoot(L"C:\\work") || TreeDelete::IsFilesystemRoot(L"\\\\srv\\share\\dir") || TreeDelete::IsFilesystemRoot(L"C"))
+		{
+			LOG_ERROR("Windows root forms mis-read");
+			return false;
+		}
+		// The NT spellings of the same roots resolve where their DOS forms do.
+		if (!TreeDelete::IsFilesystemRoot(L"\\\\?\\C:\\") || !TreeDelete::IsFilesystemRoot(L"\\\\.\\C:") ||
+		    !TreeDelete::IsFilesystemRoot(L"\\\\?\\UNC\\srv\\share\\") || !TreeDelete::IsFilesystemRoot(L"\\\\?\\Volume{123}\\") ||
+		    TreeDelete::IsFilesystemRoot(L"\\\\?\\C:\\work") || TreeDelete::IsFilesystemRoot(L"\\\\?\\UNC\\srv\\share\\dir"))
+		{
+			LOG_ERROR("NT root spellings mis-read");
+			return false;
+		}
+		// Drive-relative roots hide a dot in their first component and resolve
+		// against the drive's current directory: refused like dot-component ones.
+		if (!TreeDelete::IsDriveRelative(L"C:dir") || !TreeDelete::IsDriveRelative(L"C:.") || !TreeDelete::IsDriveRelative(L"C:..") ||
+		    TreeDelete::IsDriveRelative(L"C:\\dir") || TreeDelete::IsDriveRelative(L"C:") || TreeDelete::IsDriveRelative(L"\\\\srv\\share\\dir"))
+		{
+			LOG_ERROR("drive-relative roots mis-read");
+			return false;
+		}
+#elif defined(PLATFORM_UEFI)
+		if (!TreeDelete::IsFilesystemRoot(L"\\") || !TreeDelete::IsFilesystemRoot(L"/") || TreeDelete::IsFilesystemRoot(L"\\test_io_root"))
+		{
+			LOG_ERROR("UEFI root forms mis-read");
+			return false;
+		}
+#else
+		// Either separator spelling is the root once the platform layer normalizes it.
+		if (!TreeDelete::IsFilesystemRoot(L"/") || !TreeDelete::IsFilesystemRoot(L"\\") || TreeDelete::IsFilesystemRoot(L"/tmp") ||
+		    TreeDelete::IsFilesystemRoot(L"C:\\") || TreeDelete::IsFilesystemRoot(L""))
+		{
+			LOG_ERROR("POSIX root forms mis-read");
+			return false;
+		}
+#endif
+
+		// Dot components: "/a/b/.." is /a and "./x" is x — neither names the
+		// directory it spells; ".hidden", "..b" and "b..." are ordinary names.
+		if (!TreeDelete::HasDotComponent(L"/a/b/..") || !TreeDelete::HasDotComponent(L"/a/./b") || !TreeDelete::HasDotComponent(L"..") ||
+		    TreeDelete::HasDotComponent(L"/a/b") || TreeDelete::HasDotComponent(L"/a/.hidden") ||
+		    TreeDelete::HasDotComponent(L"/a/..b") || TreeDelete::HasDotComponent(L"/a/b..."))
+		{
+			LOG_ERROR("dot components mis-read");
+			return false;
+		}
+
+		// A name the platform layer would rewrite is unreachable: the walk leaves it
+		// in place rather than act on the entry the rewritten path names.
+#if defined(PLATFORM_WINDOWS)
+		if (!TreeDelete::NameEscapesNormalization(L"file.") || !TreeDelete::NameEscapesNormalization(L"file ") ||
+		    TreeDelete::NameEscapesNormalization(L"a.b") || TreeDelete::NameEscapesNormalization(L"a\\b") ||
+		    TreeDelete::NameEscapesNormalization(L""))
+		{
+			LOG_ERROR("Windows normalization-escaping names mis-read");
+			return false;
+		}
+#elif defined(PLATFORM_UEFI)
+		if (TreeDelete::NameEscapesNormalization(L"file.") || TreeDelete::NameEscapesNormalization(L"file ") ||
+		    TreeDelete::NameEscapesNormalization(L"a\\b") || TreeDelete::NameEscapesNormalization(L""))
+		{
+			LOG_ERROR("UEFI names mis-read as escaping normalization");
+			return false;
+		}
+#else
+		if (!TreeDelete::NameEscapesNormalization(L"a\\b") || TreeDelete::NameEscapesNormalization(L"file.") ||
+		    TreeDelete::NameEscapesNormalization(L"file ") || TreeDelete::NameEscapesNormalization(L""))
+		{
+			LOG_ERROR("POSIX normalization-escaping names mis-read");
+			return false;
+		}
+#endif
+
+		// The walk itself: "<root>/dot_dir/.." must be refused with the parent's
+		// contents intact — the walk never lists /a through "/a/b/..".
+		if (!MkDir(L"dot_dir") || !WriteTestFile(L"keeper.txt", "keep")) { LOG_ERROR("dot-component fixture"); return false; }
+		WCHAR path[160];
+		BuildTestPath(L"dot_dir\\..", Span<WCHAR>(path));
+		TreeDeleteStats stats = {0, 0};
+		if (TreeDelete::Delete(path, true, stats) || stats.EntriesDeleted != 0) { LOG_ERROR("a dot-component root was walked"); return false; }
+		BuildTestPath(L".\\dot_dir", Span<WCHAR>(path));
+		if (TreeDelete::Delete(path, true, stats) || stats.EntriesDeleted != 0) { LOG_ERROR("a dot-component root was walked"); return false; }
+		if (!PathExists(L"keeper.txt") || !PathExists(L"dot_dir")) { LOG_ERROR("a refused root cost an entry"); return false; }
+		return RmFile(L"keeper.txt") && RmDir(L"dot_dir");
 	}
 
 	static BOOL TestCleanup()

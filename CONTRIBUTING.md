@@ -178,7 +178,7 @@ For more information, see the [VSCode WSL documentation](https://code.visualstud
 │       ├── commands.h         # Command types, handler declarations, Context struct
 │       ├── commandsHandler.cc # Command handler implementations
 │       └── screen_capture.h   # Screen capture context
-├── tests/                     # Test suite (30 test suites across all layers)
+├── tests/                     # Test suite (42 test suites across all layers)
 │   ├── start.cc               # Test harness entry point
 │   └── *_tests.h              # Individual test suites
 ├── tools/
@@ -365,7 +365,7 @@ To add a new command:
 
 ## Testing
 
-The project has 39 test suites covering all layers (core, platform, lib). Tests are built as a separate executable using the same codebase.
+The project has 42 test suites covering all layers (core, platform, lib). Tests are built as a separate executable using the same codebase.
 
 #### Build and run tests
 
@@ -376,6 +376,8 @@ cmake --build --preset linux-x86_64-debug
 ```
 
 The `test-<target>-release` presets build the same suite as a position-independent image (logging on, so the results print), which is how CI runs it through the loader.
+
+The file system suite runs its destructive fixtures (tree and file delete) under a `test_io_root` directory it creates in the working directory and removes at the end; if one is already there it refuses to run rather than delete through it — remove the leftover (a previous run that crashed mid-suite leaves one) or run from another directory.
 
 **Options:**
 - `-DBUILD_TESTS=ON` — compile test suite instead of the beacon
