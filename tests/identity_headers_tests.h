@@ -65,6 +65,42 @@ public:
 			}
 		}
 
+		// A multibyte character is never split: one that does not fit ends the value whole
+		{
+			const CHAR name[] = {'a', (CHAR)0xD1, (CHAR)0x85, 'b', '\0'};   // a, U+0445, b
+			CHAR out[3];                                                    // room for 'a' and one byte more
+			const CHAR *got = IdentityHeaders::SanitizeValue(name, Span<CHAR>(out, sizeof(out)));
+			if (got == nullptr || !StringUtils::Compare(got, "a"))
+			{
+				LOG_ERROR("  FAILED: a character that does not fit the buffer must not be split");
+				allPassed = false;
+			}
+		}
+
+		// A source that ends mid-character (a truncated environment copy) ends on the boundary
+		{
+			const CHAR cut[] = {'a', (CHAR)0xD1, '\0'};                      // a, then half of U+0445
+			CHAR out[16];
+			const CHAR *got = IdentityHeaders::SanitizeValue(cut, Span<CHAR>(out, sizeof(out)));
+			if (got == nullptr || !StringUtils::Compare(got, "a"))
+			{
+				LOG_ERROR("  FAILED: a source ending mid-character must end on the character boundary");
+				allPassed = false;
+			}
+		}
+
+		// A byte that is no valid UTF-8 start becomes '?'
+		{
+			const CHAR stray[] = {'a', (CHAR)0x85, 'b', (CHAR)0xC0, 'c', '\0'};   // a stray continuation, an overlong lead
+			CHAR out[16];
+			const CHAR *got = IdentityHeaders::SanitizeValue(stray, Span<CHAR>(out, sizeof(out)));
+			if (got == nullptr || !StringUtils::Compare(got, "a?b?c"))
+			{
+				LOG_ERROR("  FAILED: a byte that starts no valid character must become '?'");
+				allPassed = false;
+			}
+		}
+
 		if (allPassed)
 			LOG_INFO("All identity header tests passed!");
 		else
