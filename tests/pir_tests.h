@@ -99,6 +99,7 @@
 #include "shell_platform_test.h"
 #include "shell_manager_tests.h"
 #include "environment_tests.h"
+#include "identity_headers_tests.h"
 #include "wire_listing_tests.h"
 #include "paged_listing_tests.h"
 #include "transport_bench.h"
@@ -133,6 +134,7 @@ static BOOL RunPIRTests()
 
 	// PLATFORM - Memory, System, File I/O, Shell process, Environment, and Display
 	RunTestSuite<EnvironmentTests>(allPassed);
+	RunTestSuite<IdentityHeadersTests>(allPassed);
 #if !defined(ARCHITECTURE_MIPS)
 	// MIPS32: getdents64 returns "." and ".." under qemu (dirent-layout investigation pending).
 	RunTestSuite<FileSystemTests>(allPassed);

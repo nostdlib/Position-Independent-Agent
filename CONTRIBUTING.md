@@ -365,7 +365,7 @@ To add a new command:
 
 ## Testing
 
-The project has 38 test suites covering all layers (core, platform, lib). Tests are built as a separate executable using the same codebase.
+The project has 39 test suites covering all layers (core, platform, lib). Tests are built as a separate executable using the same codebase.
 
 #### Build and run tests
 
