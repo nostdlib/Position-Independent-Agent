@@ -96,14 +96,15 @@ public:
 			}
 		}
 
-		// A source that ends mid-character (a truncated environment copy) ends on the boundary
+		// A source that ends mid-character (a truncated environment copy): the dangling lead is
+		// malformed and becomes '?', the rest of the value is kept
 		{
-			const CHAR cut[] = {'a', (CHAR)0xD1, '\0'};                      // a, then half of U+0445
+			const CHAR cut[] = {'a', (CHAR)0xD1, 'b', '\0'};                 // a, half of U+0445, b
 			CHAR out[16];
 			const CHAR *got = IdentityHeaders::SanitizeValue(cut, Span<CHAR>(out, sizeof(out)));
-			if (got == nullptr || !StringUtils::Compare(got, "a"))
+			if (got == nullptr || !StringUtils::Compare(got, "a?b"))
 			{
-				LOG_ERROR("  FAILED: a source ending mid-character must end on the character boundary");
+				LOG_ERROR("  FAILED: a source ending mid-character must mark the dangling lead and keep the rest");
 				allPassed = false;
 			}
 		}
@@ -116,6 +117,23 @@ public:
 			if (got == nullptr || !StringUtils::Compare(got, "a?b?c"))
 			{
 				LOG_ERROR("  FAILED: a byte that starts no valid character must become '?'");
+				allPassed = false;
+			}
+		}
+
+		// Overlong forms, UTF-16 surrogates and code points above U+10FFFF are no characters
+		{
+			const CHAR bad[] = {'a',
+				(CHAR)0xC1, (CHAR)0xBF,                     // overlong 2-byte form
+				(CHAR)0xE0, (CHAR)0x80, (CHAR)0x80,         // overlong 3-byte form
+				(CHAR)0xED, (CHAR)0xA0, (CHAR)0x80,         // U+D800, a UTF-16 surrogate
+				(CHAR)0xF4, (CHAR)0x90, (CHAR)0x80, (CHAR)0x80,   // above U+10FFFF
+				'b', '\0'};
+			CHAR out[32];
+			const CHAR *got = IdentityHeaders::SanitizeValue(bad, Span<CHAR>(out, sizeof(out)));
+			if (got == nullptr || !StringUtils::Compare(got, "a????????????b"))
+			{
+				LOG_ERROR("  FAILED: an overlong form, a surrogate or an out-of-range code point must become '?' bytes");
 				allPassed = false;
 			}
 		}

@@ -6,10 +6,10 @@
  * The identity values the host names itself by (X-Device-Name, X-User-Id).
  *
  * @details They arrive from the environment as UTF-8 - a Cyrillic user or computer
- * name is such a string - and ride verbatim: the C2 reads them back as UTF-8. The copy
- * never emits a partial character: a byte that cannot live in a header line (a control
- * char or DEL) or is not valid UTF-8 becomes '?', and a character that does not fit the
- * buffer, or whose source ends mid-character, ends the value.
+ * name is such a string - and ride verbatim: the C2 reads them back as UTF-8. Every byte
+ * that leaves is either part of a well-formed character or '?': a control char or DEL, a
+ * stray or malformed byte, an overlong form, a UTF-16 surrogate or a code point above
+ * U+10FFFF each become '?', and a character that does not fit the buffer ends the value.
  */
 class IdentityHeaders
 {
@@ -33,26 +33,22 @@ public:
 		while (value[len] != '\0' && len < room)
 		{
 			const UINT8 b = (UINT8)value[len];
-			if (b < 0x20 || b == 0x7F || Utf8Width(b) == 0)
+			const USIZE width = Utf8Width(b);
+			if (width <= 1)
+			{
+				out[len] = (width == 1 && b >= 0x20 && b != 0x7F) ? (CHAR)b : '?';
+				len++;
+				continue;
+			}
+			if (width > room - len)
+				break;
+			if (!Utf8SequenceIsWellFormed(value + len, width))
 			{
 				out[len] = '?';
 				len++;
 				continue;
 			}
-			const USIZE width = Utf8Width(b);
-			if (width > room - len)
-				break;
-			USIZE k = 1;
-			while (k < width && ((UINT8)value[len + k] & 0xC0) == 0x80)
-				k++;
-			if (k < width)
-			{
-				if (value[len + k] == '\0')
-					break;
-				out[len++] = '?';
-				continue;
-			}
-			for (k = 0; k < width; k++)
+			for (USIZE k = 0; k < width; k++)
 				out[len + k] = value[len + k];
 			len += width;
 		}
@@ -73,5 +69,29 @@ private:
 		if (b >= 0xF0 && b <= 0xF4)
 			return 4;
 		return 0;
+	}
+
+	// Whether the width bytes at s form one character: every continuation present, no
+	// overlong form, no UTF-16 surrogate, nothing above U+10FFFF. Never reads past a NUL.
+	static constexpr BOOL Utf8SequenceIsWellFormed(PCCHAR s, USIZE width)
+	{
+		const UINT8 lead = (UINT8)s[0];
+		const UINT8 second = (UINT8)s[1];
+		if ((second & 0xC0) != 0x80)
+			return false;
+		if (lead == 0xE0 && second < 0xA0)
+			return false;
+		if (lead == 0xED && second > 0x9F)
+			return false;
+		if (lead == 0xF0 && second < 0x90)
+			return false;
+		if (lead == 0xF4 && second > 0x8F)
+			return false;
+		for (USIZE k = 2; k < width; k++)
+		{
+			if (((UINT8)s[k] & 0xC0) != 0x80)
+				return false;
+		}
+		return true;
 	}
 };
