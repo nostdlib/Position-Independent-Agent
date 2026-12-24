@@ -377,6 +377,8 @@ cmake --build --preset linux-x86_64-debug
 
 The `test-<target>-release` presets build the same suite as a position-independent image (logging on, so the results print), which is how CI runs it through the loader.
 
+The file system suite runs its destructive fixtures (tree and file delete) under a `test_io_root` directory it creates in the working directory and removes at the end; if one is already there it refuses to run rather than delete through it — remove the leftover (a previous run that crashed mid-suite leaves one) or run from another directory.
+
 **Options:**
 - `-DBUILD_TESTS=ON` — compile test suite instead of the beacon
 - `-DENABLE_LOGGING=ON` — include logging output (debug build types and test images have it on; a release build refuses it without `-DALLOW_RELEASE_LOGGING=ON`, see [Logging and the two image flavors](README.md#logging-and-the-two-image-flavors))

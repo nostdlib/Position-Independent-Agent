@@ -35,6 +35,15 @@ public:
 
 		LOG_INFO("Running FileSystem Tests...");
 
+		// The destructive fixtures (tree delete, file delete) run under a fixed
+		// directory in the working directory. One that is already there is not
+		// ours to delete through: the suite refuses to run until it is removed.
+		if (PathExists(nullptr))
+		{
+			LOG_ERROR("test_io_root already exists in the working directory - remove it (or run elsewhere) before the file system suite");
+			return false;
+		}
+
 		RunTest(allPassed, &TestCreateNestedDirectories, "Create nested directories");
 		RunTest(allPassed, &TestCreateFilesInDirectories, "Create files in directories");
 		RunTest(allPassed, &TestWriteReadContent, "Write and read file content");
@@ -2175,7 +2184,9 @@ private:
 			return false;
 		}
 #else
-		if (!TreeDelete::IsFilesystemRoot(L"/") || TreeDelete::IsFilesystemRoot(L"/tmp") || TreeDelete::IsFilesystemRoot(L"C:\\") || TreeDelete::IsFilesystemRoot(L""))
+		// Either separator spelling is the root once the platform layer normalizes it.
+		if (!TreeDelete::IsFilesystemRoot(L"/") || !TreeDelete::IsFilesystemRoot(L"\\") || TreeDelete::IsFilesystemRoot(L"/tmp") ||
+		    TreeDelete::IsFilesystemRoot(L"C:\\") || TreeDelete::IsFilesystemRoot(L""))
 		{
 			LOG_ERROR("POSIX root forms mis-read");
 			return false;

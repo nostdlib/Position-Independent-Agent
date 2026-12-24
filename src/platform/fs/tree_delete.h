@@ -92,12 +92,13 @@ public:
 #endif
 	}
 
-	/// A bare filesystem root — `/` on POSIX, the volume root on UEFI, and on
-	/// Windows a drive root (`C:\`), a bare designator (`C:`, drive-relative),
-	/// the current drive's root (`\`) or a share root (`\\server\share`) — is
-	/// never a delete root: the walk would remove every writable descendant and
-	/// then fail on the root itself. A mounted path (`/mnt/data`, `D:\work`) is
-	/// not a bare root and deletes as usual.
+	/// A bare filesystem root — `/` on POSIX and the UEFI volume root (either
+	/// separator spelling: the platform layer normalizes both), and on Windows a
+	/// drive root (`C:\`), a bare designator (`C:`, drive-relative), the current
+	/// drive's root (`\`) or a share root (`\\server\share`) — is never a delete
+	/// root: the walk would remove every writable descendant and then fail on the
+	/// root itself. A mounted path (`/mnt/data`, `D:\work`) is not a bare root
+	/// and deletes as usual.
 	static BOOL IsFilesystemRoot(PCWCHAR root)
 	{
 #if defined(PLATFORM_WINDOWS)
@@ -127,10 +128,10 @@ public:
 			return i > shareStart && root[i] == 0;
 		}
 		return false;
-#elif defined(PLATFORM_UEFI)
-		return IsSeparator(root[0]) && root[1] == 0;
 #else
-		return root[0] == (WCHAR)'/' && root[1] == 0;
+		// `/` — or either separator alone: the platform layer normalizes both into
+		// the platform's own, so `\` reaches the walk as the root just the same.
+		return IsSeparator(root[0]) && root[1] == 0;
 #endif
 	}
 
