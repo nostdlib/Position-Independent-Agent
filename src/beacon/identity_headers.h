@@ -46,7 +46,12 @@ public:
 			while (k < width && ((UINT8)value[len + k] & 0xC0) == 0x80)
 				k++;
 			if (k < width)
-				break;
+			{
+				if (value[len + k] == '\0')
+					break;
+				out[len++] = '?';
+				continue;
+			}
 			for (k = 0; k < width; k++)
 				out[len + k] = value[len + k];
 			len += width;
