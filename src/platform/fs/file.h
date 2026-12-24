@@ -50,7 +50,8 @@ public:
 	 * as the specific rights, since the generic write mask expands to both and NT
 	 * only appends for the append-only shape; UEFI has no append mode, seeks to the
 	 * end, and fails the open when the end cannot be found rather than write over
-	 * the file's head).
+	 * the file's head). A UEFI write handle is opened for reading as well: FAT
+	 * under OVMF answers EFI_NOT_FOUND for an existing file opened write-only.
 	 * The returned File owns the handle and closes it on destruction (RAII).
 	 * @param path Null-terminated wide string file path.
 	 * @param flags Bitmask of ModeRead, ModeWrite, ModeAppend, ModeCreate, ModeTruncate, ModeBinary.

@@ -95,7 +95,11 @@ Result<File, Error> File::Open(PCWCHAR path, INT32 flags)
 	if (flags & File::ModeRead)
 		mode |= EFI_FILE_MODE_READ;
 	if (flags & File::ModeWrite)
-		mode |= EFI_FILE_MODE_WRITE;
+	{
+		// Never write-only: FAT under OVMF answers EFI_NOT_FOUND for an existing
+		// file opened without READ, so the writable handle is opened for both.
+		mode |= EFI_FILE_MODE_WRITE | EFI_FILE_MODE_READ;
+	}
 	if (flags & File::ModeCreate)
 		mode |= EFI_FILE_MODE_CREATE;
 
