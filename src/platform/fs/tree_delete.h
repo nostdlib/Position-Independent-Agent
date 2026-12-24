@@ -101,10 +101,12 @@ public:
 	/// and deletes as usual.
 	static BOOL IsFilesystemRoot(PCWCHAR root)
 	{
-#if defined(PLATFORM_WINDOWS)
-		const USIZE length = StringUtils::Length(root);
+		// Delete passes a root already trimmed (RootLength); trimming again keeps the
+		// answer the same for the untrimmed spelling.
+		const USIZE length = RootLength(root);
 		if (length == 0)
 			return false;
+#if defined(PLATFORM_WINDOWS)
 		if (length == 1 && IsSeparator(root[0]))
 			return true;
 		// A designator with or without its separator: `C:` is drive-relative.
@@ -112,26 +114,26 @@ public:
 			return true;
 		if (IsDriveRoot(root, length))
 			return true;
-		if (length >= 2 && IsSeparator(root[0]) && IsSeparator(root[1]))
+		if (IsSeparator(root[0]) && IsSeparator(root[1]))
 		{
 			// `\\server\share`, nothing after the share name. Anything under it
 			// (`\\server\share\dir`) is a directory on the share, not its root.
 			USIZE i = 2;
-			while (root[i] != 0 && !IsSeparator(root[i]))
+			while (i < length && !IsSeparator(root[i]))
 				i++;
-			if (root[i] == 0)
+			if (i == length)
 				return false;
 			i++;
 			const USIZE shareStart = i;
-			while (root[i] != 0 && !IsSeparator(root[i]))
+			while (i < length && !IsSeparator(root[i]))
 				i++;
-			return i > shareStart && root[i] == 0;
+			return i > shareStart && i == length;
 		}
 		return false;
 #else
 		// `/` — or either separator alone: the platform layer normalizes both into
 		// the platform's own, so `\` reaches the walk as the root just the same.
-		return IsSeparator(root[0]) && root[1] == 0;
+		return length == 1 && IsSeparator(root[0]);
 #endif
 	}
 
