@@ -1,0 +1,32 @@
+{
+  "date": "2026-12-24",
+  "commit": "8d39a04",
+  "sizes": {
+    "linux_mips64_bin": 123744,
+    "freebsd_i386_bin": 776,
+    "linux_riscv64_bin": 85208,
+    "linux_armv7a_bin": 116484,
+    "android_armv7a_bin": 118756,
+    "freebsd_x86_64_bin": 625,
+    "uefi_aarch64_bin": 1800,
+    "windows_x86_64_bin": 149727,
+    "solaris_i386_bin": 764,
+    "ios_aarch64_bin": 1872,
+    "android_x86_64_bin": 118899,
+    "freebsd_aarch64_bin": 664,
+    "windows_i386_bin": 140763,
+    "macos_x86_64_bin": 1764,
+    "linux_x86_64_bin": 116933,
+    "macos_aarch64_bin": 1872,
+    "solaris_aarch64_bin": 664,
+    "freebsd_riscv64_bin": 576,
+    "windows_aarch64_bin": 118404,
+    "linux_aarch64_bin": 90840,
+    "linux_riscv32_bin": 89594,
+    "uefi_x86_64_bin": 1784,
+    "android_aarch64_bin": 92284,
+    "windows_armv7a_bin": 102376,
+    "solaris_x86_64_bin": 625,
+    "linux_i386_bin": 123881
+  }
+}
