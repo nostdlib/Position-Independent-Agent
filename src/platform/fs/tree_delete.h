@@ -95,10 +95,12 @@ public:
 	/// A bare filesystem root — `/` on POSIX and the UEFI volume root (either
 	/// separator spelling: the platform layer normalizes both), and on Windows a
 	/// drive root (`C:\`), a bare designator (`C:`, drive-relative), the current
-	/// drive's root (`\`) or a share root (`\\server\share`) — is never a delete
-	/// root: the walk would remove every writable descendant and then fail on the
-	/// root itself. A mounted path (`/mnt/data`, `D:\work`) is not a bare root
-	/// and deletes as usual.
+	/// drive's root (`\`) or a share root (`\\server\share`), in their NT
+	/// spellings too (`\\?\C:\`, `\\.\C:`, `\\?\UNC\server\share`,
+	/// `\\?\Volume{...}\` — NT resolves them to the same places) — is never a
+	/// delete root: the walk would remove every writable descendant and then
+	/// fail on the root itself. A mounted path (`/mnt/data`, `D:\work`) is not a
+	/// bare root and deletes as usual.
 	static BOOL IsFilesystemRoot(PCWCHAR root)
 	{
 		// Delete passes a root already trimmed (RootLength); trimming again keeps the
@@ -107,27 +109,45 @@ public:
 		if (length == 0)
 			return false;
 #if defined(PLATFORM_WINDOWS)
-		if (length == 1 && IsSeparator(root[0]))
+		// The NT spellings of the same roots — `\\?\C:\`, `\\.\C:\`, `\\?\UNC\server\share`,
+		// `\\?\Volume{...}\` — resolve where their DOS forms do, so the prefix is
+		// skipped and the rest judged alike.
+		USIZE start = 0;
+		if (length > 4 && IsSeparator(root[0]) && IsSeparator(root[1]) && (root[2] == (WCHAR)'?' || root[2] == (WCHAR)'.') && IsSeparator(root[3]))
+			start = 4;
+		const PCWCHAR path = root + start;
+		const USIZE size = length - start;
+		if (size == 1 && IsSeparator(path[0]))
 			return true;
 		// A designator with or without its separator: `C:` is drive-relative.
-		if (length == 2 && root[1] == (WCHAR)':')
+		if (size == 2 && path[1] == (WCHAR)':')
 			return true;
-		if (IsDriveRoot(root, length))
+		if (IsDriveRoot(path, size))
 			return true;
-		if (IsSeparator(root[0]) && IsSeparator(root[1]))
+		// A volume named by GUID: `Volume{...}` and nothing after it.
+		if (size > 8 && path[0] == (WCHAR)'V' && path[1] == (WCHAR)'o' && path[2] == (WCHAR)'l' && path[3] == (WCHAR)'u' &&
+		    path[4] == (WCHAR)'m' && path[5] == (WCHAR)'e' && path[6] == (WCHAR)'{' && path[size - 1] == (WCHAR)'}')
+			return true;
+		// A share root: `\\server\share`, or `UNC\server\share` behind the NT
+		// prefix — nothing after the share name. Anything under it
+		// (`\\server\share\dir`) is a directory on the share, not its root.
+		USIZE i = 0;
+		if (IsSeparator(path[0]) && IsSeparator(path[1]))
+			i = 2;
+		else if (size > 4 && path[0] == (WCHAR)'U' && path[1] == (WCHAR)'N' && path[2] == (WCHAR)'C' && IsSeparator(path[3]))
+			i = 4;
+		if (i != 0)
 		{
-			// `\\server\share`, nothing after the share name. Anything under it
-			// (`\\server\share\dir`) is a directory on the share, not its root.
-			USIZE i = 2;
-			while (i < length && !IsSeparator(root[i]))
+			const USIZE serverStart = i;
+			while (i < size && !IsSeparator(path[i]))
 				i++;
-			if (i == length)
+			if (i == size || i == serverStart)
 				return false;
 			i++;
 			const USIZE shareStart = i;
-			while (i < length && !IsSeparator(root[i]))
+			while (i < size && !IsSeparator(path[i]))
 				i++;
-			return i > shareStart && i == length;
+			return i > shareStart && i == size;
 		}
 		return false;
 #else

@@ -2177,6 +2177,14 @@ private:
 			LOG_ERROR("Windows root forms mis-read");
 			return false;
 		}
+		// The NT spellings of the same roots resolve where their DOS forms do.
+		if (!TreeDelete::IsFilesystemRoot(L"\\\\?\\C:\\") || !TreeDelete::IsFilesystemRoot(L"\\\\.\\C:") ||
+		    !TreeDelete::IsFilesystemRoot(L"\\\\?\\UNC\\srv\\share\\") || !TreeDelete::IsFilesystemRoot(L"\\\\?\\Volume{123}\\") ||
+		    TreeDelete::IsFilesystemRoot(L"\\\\?\\C:\\work") || TreeDelete::IsFilesystemRoot(L"\\\\?\\UNC\\srv\\share\\dir"))
+		{
+			LOG_ERROR("NT root spellings mis-read");
+			return false;
+		}
 #elif defined(PLATFORM_UEFI)
 		if (!TreeDelete::IsFilesystemRoot(L"\\") || !TreeDelete::IsFilesystemRoot(L"/") || TreeDelete::IsFilesystemRoot(L"\\test_io_root"))
 		{
