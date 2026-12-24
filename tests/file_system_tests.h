@@ -2185,6 +2185,14 @@ private:
 			LOG_ERROR("NT root spellings mis-read");
 			return false;
 		}
+		// Drive-relative roots hide a dot in their first component and resolve
+		// against the drive's current directory: refused like dot-component ones.
+		if (!TreeDelete::IsDriveRelative(L"C:dir") || !TreeDelete::IsDriveRelative(L"C:.") || !TreeDelete::IsDriveRelative(L"C:..") ||
+		    TreeDelete::IsDriveRelative(L"C:\\dir") || TreeDelete::IsDriveRelative(L"C:") || TreeDelete::IsDriveRelative(L"\\\\srv\\share\\dir"))
+		{
+			LOG_ERROR("drive-relative roots mis-read");
+			return false;
+		}
 #elif defined(PLATFORM_UEFI)
 		if (!TreeDelete::IsFilesystemRoot(L"\\") || !TreeDelete::IsFilesystemRoot(L"/") || TreeDelete::IsFilesystemRoot(L"\\test_io_root"))
 		{

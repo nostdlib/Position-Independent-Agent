@@ -171,6 +171,19 @@ public:
 		return length;
 	}
 
+	/// Windows alone: `C:dir` is relative to the current directory on that drive,
+	/// and its first component hides a dot (`C:..`). The panel sends absolute
+	/// paths; a drive-relative root is refused like a dot-component one.
+	static constexpr BOOL IsDriveRelative(PCWCHAR root)
+	{
+#if defined(PLATFORM_WINDOWS)
+		return root[0] != 0 && root[1] == (WCHAR)':' && root[2] != 0 && !IsSeparator(root[2]);
+#else
+		(void)root;
+		return false;
+#endif
+	}
+
 	/// True when any component of the path is `.` or `..`: such a root resolves
 	/// to a directory other than the one it spells, and `/a/b/..` would have its
 	/// contents — /a's — deleted before the walk's own final removal fails.
@@ -244,7 +257,7 @@ public:
 			return Result<VOID, Error>::Err(Error::Fs_DeleteDirFailed);
 		Memory::Copy(root, path, rootLength * sizeof(WCHAR));
 		root[rootLength] = (WCHAR)0;
-		if (IsFilesystemRoot(root) || HasDotComponent(root))
+		if (IsFilesystemRoot(root) || IsDriveRelative(root) || HasDotComponent(root))
 			return Result<VOID, Error>::Err(Error(Error::Command_Invalid));
 
 		Result<BOOL, Error> link = Directory::IsLink(root);

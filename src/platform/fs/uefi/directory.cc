@@ -53,9 +53,11 @@ Result<VOID, Error> Directory::Delete(PCWCHAR path)
 	if (dirHandle == nullptr)
 		return Result<VOID, Error>::Err(Error::Fs_DeleteDirFailed);
 
-	// EFI_FILE_PROTOCOL.Delete works for both files and directories
+	// EFI_FILE_PROTOCOL.Delete works for both files and directories. Only
+	// EFI_SUCCESS is a deletion — EFI_WARN_DELETE_FAILURE closed the handle but
+	// left the entry, and must never read as success.
 	EFI_STATUS status = dirHandle->Delete(dirHandle);
-	if (EFI_ERROR_CHECK(status))
+	if (status != EFI_SUCCESS)
 		return Result<VOID, Error>::Err(Error::Uefi((UINT32)status), Error::Fs_DeleteDirFailed);
 	return Result<VOID, Error>::Ok();
 }

@@ -115,9 +115,10 @@ typedef enum
 #define EFI_ALREADY_STARTED EFI_ERROR(20)
 #define EFI_ABORTED EFI_ERROR(21)
 
-// Warning codes (high bit clear, but non-zero)
-#define EFI_WARN_UNKNOWN_GLYPH 1
-#define EFI_WARN_DELETE_FAILURE 2
+// Warning codes — EFI_ERROR()-encoded like error codes (the high bit is set);
+// they differ in severity, not in shape
+#define EFI_WARN_UNKNOWN_GLYPH EFI_ERROR(1)
+#define EFI_WARN_DELETE_FAILURE EFI_ERROR(2)
 
 // =============================================================================
 // Task Priority Levels

@@ -157,8 +157,11 @@ Result<VOID, Error> File::Delete(PCWCHAR path)
 		return Result<VOID, Error>::Err(Error::Fs_DeleteFailed);
 
 	// EFI_FILE_PROTOCOL.Delete closes the handle and deletes the file
+	// EFI_FILE_PROTOCOL.Delete closes the handle and deletes the file
 	EFI_STATUS status = handle->Delete(handle);
-	if (EFI_ERROR_CHECK(status))
+	// Only EFI_SUCCESS is a deletion: EFI_WARN_DELETE_FAILURE means the handle
+	// closed but the file is still there, and must never read as success.
+	if (status != EFI_SUCCESS)
 		return Result<VOID, Error>::Err(Error::Uefi((UINT32)status), Error::Fs_DeleteFailed);
 	return Result<VOID, Error>::Ok();
 }
