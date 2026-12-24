@@ -77,6 +77,25 @@ public:
 			}
 		}
 
+		// A 4-byte character rides whole, and is dropped whole when only part of it fits
+		{
+			const CHAR name[] = {'a', (CHAR)0xF0, (CHAR)0x9F, (CHAR)0x98, (CHAR)0x80, 'b', '\0'};   // a, U+1F600, b
+			CHAR out[16];
+			const CHAR *got = IdentityHeaders::SanitizeValue(name, Span<CHAR>(out, sizeof(out)));
+			if (got == nullptr || !StringUtils::Compare(got, name))
+			{
+				LOG_ERROR("  FAILED: a 4-byte character must ride byte for byte");
+				allPassed = false;
+			}
+			CHAR small[4];                                                   // room for 'a' and three bytes: not the whole character
+			got = IdentityHeaders::SanitizeValue(name, Span<CHAR>(small, sizeof(small)));
+			if (got == nullptr || !StringUtils::Compare(got, "a"))
+			{
+				LOG_ERROR("  FAILED: a 4-byte character that does not fit must not be split");
+				allPassed = false;
+			}
+		}
+
 		// A source that ends mid-character (a truncated environment copy) ends on the boundary
 		{
 			const CHAR cut[] = {'a', (CHAR)0xD1, '\0'};                      // a, then half of U+0445
